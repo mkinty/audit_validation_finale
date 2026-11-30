@@ -57,6 +57,8 @@ def dialogues(monkeypatch):
     for nom in ("showinfo", "showwarning", "showerror"):
         monkeypatch.setattr(module_app.messagebox, nom, repondre(None))
     monkeypatch.setattr(module_app.messagebox, "askyesno", repondre(True))
+    # Jamais de vraie fenêtre « Enregistrer sous » (elle bloquerait les tests) : annulée par défaut
+    monkeypatch.setattr(module_app.filedialog, "asksaveasfilename", lambda **kw: "")
     monkeypatch.setattr(module_app, "ouvrir_dans_navigateur", lambda chemin: True)
     return traces
 

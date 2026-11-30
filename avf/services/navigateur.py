@@ -30,6 +30,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -96,6 +97,17 @@ class NavigateurPilote:
         return False
 
     def demarrer(self) -> None:
+        """Lance le navigateur. Si le profil de l'outil est encore tenu par un navigateur resté
+        ouvert (lancement précédent de l'outil, fenêtre de connexion oubliée…), celui-ci est
+        fermé puis le lancement est refait une fois."""
+        try:
+            self._demarrer()
+        except NavigateurIndisponible as exc:
+            if "arrêté au démarrage" not in str(exc) or not fermer_navigateurs_du_profil(self.profil):
+                raise
+            self._demarrer()
+
+    def _demarrer(self) -> None:
         if not self.executable:
             raise NavigateurIndisponible("ni Microsoft Edge ni Google Chrome n'ont été trouvés sur ce poste")
         os.makedirs(self.profil, exist_ok=True)
@@ -116,7 +128,9 @@ class NavigateurPilote:
         while time.monotonic() < limite:
             if self.processus.poll() is not None:
                 raise NavigateurIndisponible(
-                    "le navigateur s'est arrêté au démarrage (profil déjà ouvert dans une autre fenêtre ?)")
+                    "le navigateur s'est arrêté au démarrage : le profil de connexion de l'outil est déjà "
+                    "ouvert par un autre navigateur — fermez les fenêtres Edge ouvertes par l'outil, ou "
+                    "cliquez sur « 🚪 Oublier » puis « 🔗 Se connecter »")
             try:
                 with open(fichier_port, encoding="utf-8") as f:
                     self.port = int(f.readline().strip())
@@ -245,6 +259,36 @@ class NavigateurPilote:
             except subprocess.TimeoutExpired:
                 self.processus.kill()
         self.processus = None
+
+
+def fermer_navigateurs_du_profil(profil: str) -> bool:
+    """Ferme les navigateurs lancés sur ``profil`` (le profil **réservé à l'outil** : jamais les
+    fenêtres Edge de l'utilisateur). Vrai si au moins un a été fermé. Ne lève jamais."""
+    cible = os.path.normcase(os.path.abspath(profil)).rstrip("\\")
+    script = ("Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' OR Name='chrome.exe'\" | "
+              "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }")
+    try:
+        sortie = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                                capture_output=True, timeout=30,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        texte = (sortie or b"").decode("utf-8", errors="ignore")
+    except Exception:  # noqa: BLE001
+        return False
+    pids = []
+    for ligne in texte.splitlines():
+        pid, _, commande = ligne.partition("\t")
+        m = re.search(r'--user-data-dir="?([^"]+?)"?(?:\s--|\s*$)', commande)
+        if pid.strip().isdigit() and m and os.path.normcase(os.path.abspath(m.group(1))).rstrip("\\") == cible:
+            pids.append(pid.strip())
+    for pid in pids:
+        try:
+            subprocess.run(["taskkill", "/PID", pid, "/T", "/F"], capture_output=True, timeout=15,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:  # noqa: BLE001
+            pass
+    if pids:
+        time.sleep(1.5)                     # le profil est libéré par le système
+    return bool(pids)
 
 
 # En-têtes que la page fixe elle-même (cookies de session, identité du navigateur).

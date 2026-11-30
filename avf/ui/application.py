@@ -1175,7 +1175,8 @@ class Application(tk.Tk):
 
     def _maj_etat(self) -> None:
         racine_ok = self._racine_ok()
-        self.btn_connecter.config(state="normal" if not self.occupe else "disabled")
+        self.btn_connecter.config(state="normal" if not self.occupe else "disabled",
+                                  text="🔄 Reconnecter" if self._source_sp is not None else "🔗 Se connecter")
         self.btn_oublier.config(state="normal" if not self.occupe else "disabled")
         for bouton_radio in self.choix_source.values():
             bouton_radio.config(state="normal" if not self.occupe else "disabled")

@@ -91,6 +91,13 @@ synchronisation et sans Excel, et plusieurs fichiers sont lus à la fois.
   fenêtre), tant que l'outil tourne : **ne fermez pas sa fenêtre**. Si vous la fermez,
   cliquez de nouveau sur « Se connecter ». Rien n'est contourné : c'est votre page
   SharePoint qui appelle l'API de son propre site.
+- **`🔄 Reconnecter`** (le bouton prend ce nom une fois connecté) : si la session est
+  toujours valide, elle est reprise aussitôt, sans navigateur. Sinon (session expirée,
+  fenêtre du navigateur fermée), le navigateur gardé ouvert est d'abord fermé, puis la
+  connexion est refaite. Si le profil de l'outil est encore tenu par un Edge resté
+  ouvert, par exemple après un arrêt brutal de l'outil, cet Edge est fermé
+  automatiquement. Seuls les Edge lancés sur le profil réservé à l'outil sont concernés,
+  jamais vos propres fenêtres. Fini l'erreur « le navigateur s'est arrêté au démarrage ».
 - `🚪 Oublier` efface la session et le profil, pour changer de compte par exemple. Il
   ferme aussi le navigateur gardé ouvert.
 - **Session expirée pendant un audit** : les communes concernées sont signalées en

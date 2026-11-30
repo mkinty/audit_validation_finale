@@ -361,6 +361,8 @@ class _NavigateurQuiRelaie(_FauxNavigateur):
     def requete(self, hote, methode, url, entetes=None, donnees=None, delai_s=60):
         import urllib.error
         import urllib.request
+        if not self.ouvert():
+            raise NavigateurFerme("fenêtre du navigateur fermée")
         self.relayees.append((methode, url))
         r = urllib.request.Request(url, data=donnees, method=methode,
                                    headers={**(entetes or {}), "Cookie": "FedAuth=valide"})
@@ -412,6 +414,55 @@ def test_connexion_par_le_navigateur_quand_l_outil_n_atteint_pas_sharepoint(serv
         sp.fermer_navigateurs()
         sp._CLIENTS.clear()
     assert lances[0].ferme and sp._NAVIGATEURS == {}
+
+
+def test_reconnecter_session_toujours_valide(source_api):
+    """« 🔄 Reconnecter » avec une session valide : aucun navigateur relancé."""
+    _FauxNavigateur.lances = []
+    messages = []
+    source = sp.connecter_navigateur(LIEN, on_etape=messages.append, fabrique=_fabrique())
+    assert source.mode == API and _FauxNavigateur.lances == []
+    assert messages == ["✅ session SharePoint toujours valide"]
+
+
+def test_reconnecter_apres_fermeture_du_navigateur_relais(serveur, monkeypatch):
+    """Poste SFR : connecté par le navigateur, puis « Reconnecter » — l'ancien navigateur est
+    fermé AVANT d'en relancer un (le profil ne s'ouvre qu'une fois)."""
+    monkeypatch.setattr(sp.time, "sleep", lambda s: None)
+    srv, _ = serveur
+    evenements, lances = [], []
+
+    class _Nav(_NavigateurQuiRelaie):
+        def __enter__(self):
+            evenements.append(("lance", lances.index(self)))
+            return self
+
+        def __exit__(self, *exc):
+            evenements.append(("ferme", lances.index(self)))
+            self.ferme = True
+            return False
+
+    def fabrique(url, visible=True):
+        nav = _Nav(url, visible)
+        lances.append(nav)
+        return nav
+
+    def client_factory(hote, cookies):
+        base = "http://127.0.0.1:9" if cookies else f"http://127.0.0.1:{srv.server_port}"
+        return rest.ClientSharePoint(hote, cookies, base=base)
+
+    try:
+        sp.connecter_navigateur(LIEN, fabrique=fabrique, client_factory=client_factory)
+        lances[0].ferme_apres = 0                      # l'utilisateur ferme la fenêtre du navigateur
+        lances[0].ouvert = lambda: False
+        messages = []
+        sp.connecter_navigateur(LIEN, on_etape=messages.append, fabrique=fabrique, client_factory=client_factory)
+        assert evenements.index(("ferme", 0)) < evenements.index(("lance", 1))
+        assert any("nouvelle connexion" in m for m in messages)
+        assert sp._NAVIGATEURS[HOTE] is lances[1]
+    finally:
+        sp.fermer_navigateurs()
+        sp._CLIENTS.clear()
 
 
 def test_erreur_reseau_dite_au_lieu_d_attendre_en_silence(serveur, monkeypatch):

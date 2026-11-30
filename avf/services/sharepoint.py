@@ -240,11 +240,31 @@ def connecter_navigateur(
     """
     lien = analyser_lien(texte)
     dits: set[str] = set()
-    echecs_page = [0]       # essais directs refusés alors que la page SharePoint est affichée
 
     def dire(message: str) -> None:
         if on_etape is not None:
             on_etape(message)
+
+    # « Reconnecter » : la session en cours est-elle encore valide ? Alors rien à relancer.
+    with _VERROU_CLIENTS:
+        deja = _CLIENTS.get(lien.hote)
+    if deja is not None:
+        try:
+            deja.verifier(lien.chemin)
+            dire("✅ session SharePoint toujours valide" + (" — accès par le navigateur"
+                                                          if deja.transport is not None else ""))
+            return SourceAudit(API, lien.url, lien.url)
+        except FileNotFoundError as exc:
+            raise AccesImpossible(f"connecté à SharePoint, mais le dossier est introuvable : {lien.chemin} "
+                                  "— vérifiez le lien (il doit ouvrir le dossier racine dans le navigateur)") from exc
+        except Exception:  # noqa: BLE001 — session expirée, navigateur relais fermé, réseau…
+            dire("session précédente expirée (ou navigateur fermé) : nouvelle connexion")
+    # Le profil du navigateur ne peut être ouvert qu'une fois : le navigateur gardé ouvert
+    # (accès par le navigateur) est fermé avant d'en relancer un.
+    with _VERROU_CLIENTS:
+        _CLIENTS.pop(lien.hote, None)
+    fermer_navigateurs()
+    echecs_page = [0]       # essais directs refusés alors que la page SharePoint est affichée
 
     def dire_une_fois(message: str) -> None:
         if message not in dits:
