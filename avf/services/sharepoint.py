@@ -52,6 +52,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import atexit
 import os
 import re
 import shutil
@@ -201,6 +202,7 @@ def enregistrer_client(client: rest.ClientSharePoint) -> None:
 def oublier_connexion() -> None:
     """Oublie les sessions de l'outil (mémoire et profil du navigateur dédié)."""
     from .navigateur import dossier_profil
+    fermer_navigateurs()
     with _VERROU_CLIENTS:
         _CLIENTS.clear()
     shutil.rmtree(dossier_profil(), ignore_errors=True)
@@ -219,8 +221,15 @@ def connecter_navigateur(
 
     1. Sans fenêtre : le profil dédié a peut-être encore une session valide.
     2. Sinon (``interactif``) : une fenêtre du navigateur s'ouvre sur le dossier ;
-       l'utilisateur s'identifie ; dès que la session ouvre le dossier par l'API,
-       la fenêtre se ferme et l'outil est connecté.
+       l'utilisateur s'identifie (ou l'est automatiquement) ; dès que la session ouvre
+       le dossier par l'API, l'outil est connecté.
+
+    La session est essayée de deux façons : **directement** (cookies du navigateur,
+    réseau de l'outil), puis, si SharePoint n'est pas joignable ainsi (proxy PAC,
+    inspection SSL, session liée au réseau du navigateur…), **par le navigateur**
+    lui-même (``NavigateurPilote.requete``). Dans ce second cas le navigateur reste
+    ouvert (réduit) tant que l'outil s'en sert. Les échecs sont dits au fil de l'eau :
+    plus d'attente silencieuse.
 
     Raises:
         LienInvalide: lien inexploitable.
@@ -230,17 +239,21 @@ def connecter_navigateur(
         rest.AuthentificationRequise: non interactif et aucune session valide.
     """
     lien = analyser_lien(texte)
+    dits: set[str] = set()
+    echecs_page = [0]       # essais directs refusés alors que la page SharePoint est affichée
 
     def dire(message: str) -> None:
         if on_etape is not None:
             on_etape(message)
 
-    def essayer(nav: NavigateurPilote) -> rest.ClientSharePoint | None:
-        client = client_factory(lien.hote, cookies_pour(nav.cookies(), lien.hote))
+    def dire_une_fois(message: str) -> None:
+        if message not in dits:
+            dits.add(message)
+            dire(message)
+
+    def verifier(client: rest.ClientSharePoint) -> rest.ClientSharePoint:
         try:
             client.verifier(lien.chemin)
-        except rest.AuthentificationRequise:
-            return None
         except FileNotFoundError as exc:
             raise AccesImpossible(
                 f"connecté à SharePoint, mais le dossier est introuvable : {lien.chemin} "
@@ -248,39 +261,135 @@ def connecter_navigateur(
             ) from exc
         return client
 
-    def attendre(nav: NavigateurPilote, limite_s: float, pas_s: float) -> rest.ClientSharePoint | None:
+    def essayer(nav: NavigateurPilote) -> tuple[rest.ClientSharePoint | None, bool]:
+        """``(client, par le navigateur ?)`` ; ``(None, False)`` : pas encore connecté."""
+        erreur = None
+        try:
+            client = client_factory(lien.hote, cookies_pour(nav.cookies(), lien.hote))
+            client.delai_s = min(client.delai_s, 20)        # pas d'attente d'une minute par essai
+            client = verifier(client)
+            client.delai_s = 60
+            return client, False
+        except (AccesImpossible, NavigateurFerme, NavigateurIndisponible):
+            raise
+        except rest.AuthentificationRequise as exc:
+            erreur = exc
+        except (OSError, RuntimeError) as exc:              # proxy, SSL, réseau…
+            erreur = exc
+        # La page SharePoint s'affiche dans le navigateur : l'utilisateur y est connecté.
+        page_sur = getattr(nav, "page_sur", None)
+        if page_sur is None or page_sur(lien.hote) is None:
+            if isinstance(erreur, OSError) and not isinstance(erreur, rest.AuthentificationRequise):
+                dire_une_fois(f"⚠ SharePoint injoignable directement par l'outil : {_texte_erreur(erreur)}")
+            return None, False
+        echecs_page[0] += 1
+        if echecs_page[0] < 2:          # la session vient peut-être juste d'être établie : on réessaie
+            return None, False
+        dire_une_fois("🌐 SharePoint est ouvert dans le navigateur, mais l'outil ne l'atteint pas directement "
+                      f"({_texte_erreur(erreur)}) — essai en passant par le navigateur…")
+        client = client_factory(lien.hote, {})
+        client.transport = lambda methode, url, entetes, donnees, delai: nav.requete(
+            lien.hote, methode, url, entetes, donnees, delai)
+        try:
+            return verifier(client), True
+        except (AccesImpossible, NavigateurFerme):
+            raise
+        except rest.AuthentificationRequise:
+            return None, False                               # identification pas finie
+        except (OSError, RuntimeError) as exc:
+            dire_une_fois(f"⚠ même par le navigateur, SharePoint ne répond pas : {_texte_erreur(exc)}")
+            return None, False
+
+    def attendre(nav: NavigateurPilote, limite_s: float, pas_s: float):
         fin = time.monotonic() + limite_s
         while time.monotonic() < fin:
             if not nav.ouvert():
                 raise NavigateurFerme("fenêtre du navigateur fermée avant la fin de la connexion")
-            try:
-                client = essayer(nav)
-            except NavigateurFerme:
-                raise
-            except (OSError, RuntimeError) as exc:   # navigateur pas encore prêt, réseau…
-                if isinstance(exc, (AccesImpossible, NavigateurIndisponible)):
-                    raise
-                client = None
+            client, par_navigateur = essayer(nav)
             if client is not None:
-                return client
+                return client, par_navigateur
             time.sleep(pas_s)
-        return None
+        return None, False
+
+    def ouvrir(visible: bool) -> NavigateurPilote:
+        nav = fabrique(lien.url, visible=visible)
+        nav.__enter__()
+        return nav
+
+    def finir(nav: NavigateurPilote, client, par_navigateur: bool) -> None:
+        if par_navigateur:
+            garder_navigateur(lien.hote, nav)
+        else:
+            nav.__exit__(None, None, None)
 
     dire("vérification d'une session SharePoint existante…")
-    with fabrique(lien.url, visible=False) as nav:
-        client = attendre(nav, delai_silencieux_s, 1.0)
+    nav = ouvrir(False)
+    try:
+        client, par_navigateur = attendre(nav, delai_silencieux_s, 1.0)
+    except BaseException:
+        nav.__exit__(None, None, None)
+        raise
+    finir(nav, client, par_navigateur)
     if client is None:
         if not interactif:
             raise rest.AuthentificationRequise("connexion SharePoint requise : cliquez sur « Se connecter »")
         dire("🔑 identifiez-vous dans la fenêtre du navigateur (compte professionnel) — "
              "cochez « Rester connecté » pour ne plus avoir à le faire")
-        with fabrique(lien.url, visible=True) as nav:
-            client = attendre(nav, delai_s, 2.0)
+        nav = ouvrir(True)
+        try:
+            client, par_navigateur = attendre(nav, delai_s, 2.0)
             if client is None:
-                raise AccesImpossible(f"connexion SharePoint non terminée en {delai_s / 60:.0f} min")
+                raise AccesImpossible(f"connexion SharePoint non terminée en {delai_s / 60:.0f} min"
+                                      + (" — " + " ; ".join(sorted(dits)) if dits else ""))
+        except BaseException:
+            nav.__exit__(None, None, None)
+            raise
+        finir(nav, client, par_navigateur)
+        if par_navigateur:
+            getattr(nav, "reduire", lambda: None)()
+            dire("✅ identification réussie — l'outil passe par le navigateur pour joindre SharePoint : "
+                 "laissez sa fenêtre ouverte (elle est réduite)")
+        else:
             dire("✅ identification réussie — fermeture du navigateur")
+    elif par_navigateur:
+        dire("✅ session SharePoint retrouvée — accès par le navigateur (fenêtre invisible)")
     enregistrer_client(client)
     return SourceAudit(API, lien.url, lien.url)
+
+
+_NAVIGATEURS: dict[str, NavigateurPilote] = {}
+
+
+def garder_navigateur(hote: str, nav: NavigateurPilote) -> None:
+    """Garde ouvert le navigateur par lequel passent les requêtes de ``hote``."""
+    with _VERROU_CLIENTS:
+        ancien = _NAVIGATEURS.pop(hote, None)
+        _NAVIGATEURS[hote] = nav
+    if ancien is not None and ancien is not nav:
+        ancien.__exit__(None, None, None)
+
+
+def fermer_navigateurs() -> None:
+    """Ferme les navigateurs gardés ouverts (fin de l'outil, « Oublier »)."""
+    with _VERROU_CLIENTS:
+        navs = list(_NAVIGATEURS.values())
+        _NAVIGATEURS.clear()
+    for nav in navs:
+        try:
+            nav.__exit__(None, None, None)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+atexit.register(fermer_navigateurs)
+
+
+def _texte_erreur(exc: BaseException | None) -> str:
+    if exc is None:
+        return "raison inconnue"
+    raison = getattr(exc, "reason", None)          # urllib.error.URLError : la vraie cause
+    texte = str(raison if raison is not None and not isinstance(exc, rest.AuthentificationRequise) else exc)
+    return (texte or exc.__class__.__name__).split("\n")[0][:200]
 
 
 def navigateur_disponible() -> bool:

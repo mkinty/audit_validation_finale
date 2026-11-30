@@ -347,6 +347,104 @@ def test_delai_de_connexion_depasse(serveur, monkeypatch):
                                 client_factory=_client_factory(serveur))
 
 
+class _NavigateurQuiRelaie(_FauxNavigateur):
+    """Poste d'entreprise : le navigateur affiche SharePoint (connecté automatiquement), mais
+    l'outil ne l'atteint pas directement — les requêtes passent par la page du navigateur."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.relayees = []
+
+    def page_sur(self, hote):
+        return {"url": f"https://{hote}/sites/SNA", "webSocketDebuggerUrl": "ws://127.0.0.1:1/x"}
+
+    def requete(self, hote, methode, url, entetes=None, donnees=None, delai_s=60):
+        import urllib.error
+        import urllib.request
+        self.relayees.append((methode, url))
+        r = urllib.request.Request(url, data=donnees, method=methode,
+                                   headers={**(entetes or {}), "Cookie": "FedAuth=valide"})
+        try:
+            with urllib.request.urlopen(r, timeout=10) as rep:
+                return rep.status, rep.read(), dict(rep.headers.items())
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read(), dict(exc.headers.items())
+
+    def reduire(self):
+        self.reduit = True
+
+
+def test_connexion_par_le_navigateur_quand_l_outil_n_atteint_pas_sharepoint(serveur, racine, monkeypatch, tmp_path):
+    """Cas du poste SFR : connecté dans le navigateur, mais message « identifiez-vous » sans fin."""
+    monkeypatch.setattr(sp.time, "sleep", lambda s: None)
+    srv, faux = serveur
+    lances = []
+
+    def fabrique(url, visible=True):
+        nav = _NavigateurQuiRelaie(url, visible)
+        lances.append(nav)
+        return nav
+
+    # Accès direct impossible (proxy de l'entreprise) : port fermé.
+    injoignable = lambda hote, cookies: rest.ClientSharePoint(hote, cookies, base="http://127.0.0.1:9")
+
+    def client_factory(hote, cookies):
+        if cookies:               # direct, avec les cookies : injoignable
+            return injoignable(hote, cookies)
+        return rest.ClientSharePoint(hote, {}, base=f"http://127.0.0.1:{srv.server_port}")
+
+    messages = []
+    try:
+        source = sp.connecter_navigateur(LIEN, on_etape=messages.append, fabrique=fabrique,
+                                         client_factory=client_factory)
+        assert source.mode == API and [n.visible for n in lances] == [False]     # sans fenêtre
+        assert any("passant par le navigateur" in m for m in messages)
+        assert any("accès par le navigateur" in m for m in messages)
+        assert sp._NAVIGATEURS[HOTE] is lances[0] and not getattr(lances[0], "ferme", False)   # gardé ouvert
+        # Lecture et écriture passent par le navigateur
+        with sp.acces_pour(source) as acces:
+            c = auditer_communes(["13001"], source.racine, source=source, acces=acces).communes[0]
+        assert c.statut is StatutAudit.OK and c.nb_lignes
+        bilan = mettre_a_jour({"13001": ["13001_2"]}, ReglesConfig.defaut(), source.racine, source=source)
+        assert bilan.nb_communes_ok == 1 and bilan.echecs == {}
+        assert any(m == "POST" for m, _ in lances[0].relayees)
+    finally:
+        sp.fermer_navigateurs()
+        sp._CLIENTS.clear()
+    assert lances[0].ferme and sp._NAVIGATEURS == {}
+
+
+def test_erreur_reseau_dite_au_lieu_d_attendre_en_silence(serveur, monkeypatch):
+    monkeypatch.setattr(sp.time, "sleep", lambda s: None)
+    messages = []
+    with pytest.raises(sp.AccesImpossible, match="injoignable directement"):
+        sp.connecter_navigateur(LIEN, on_etape=messages.append, delai_silencieux_s=0.05, delai_s=0.3,
+                                fabrique=_fabrique(),
+                                client_factory=lambda h, c: rest.ClientSharePoint(h, c, base="http://127.0.0.1:9"))
+    assert sum("injoignable directement par l'outil" in m for m in messages) == 1   # dit une fois
+
+
+def test_transport_navigateur_session_expiree(client):
+    client.transport = lambda *a: (0, b"", {})
+    with pytest.raises(rest.AuthentificationRequise):
+        client.dossiers(DOSSIER)
+    client.transport = lambda *a: (423, b'{"error":{"message":{"value":"locked"}}}', {})
+    with pytest.raises(rest.FichierVerrouille):
+        client.dossiers(DOSSIER)
+
+
+def test_websocket_trame_masquee_grande():
+    from avf.services.navigateur import _WebSocket
+    ws = _WebSocket.__new__(_WebSocket)
+    envoye = []
+    ws._socket = type("S", (), {"sendall": lambda self, d: envoye.append(d)})()
+    donnees = os.urandom(200_000)
+    ws._trame(0x2, donnees)
+    trame = envoye[0]
+    masque, charge = trame[10:14], trame[14:]
+    assert bytes(b ^ masque[i % 4] for i, b in enumerate(charge)) == donnees
+
+
 def test_oublier_la_connexion(tmp_path, monkeypatch, source_api):
     from avf.services import navigateur
     profil = tmp_path / "profil"

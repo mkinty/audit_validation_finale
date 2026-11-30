@@ -75,7 +75,24 @@ synchronisation et sans Excel, et plusieurs fichiers sont lus à la fois.
   valide.
 - **Communication avec Edge** : elle passe par son protocole de débogage, ouvert
   uniquement en local (127.0.0.1).
-- `🚪 Oublier` efface la session et le profil, pour changer de compte par exemple.
+- **Poste d'entreprise : passage par le navigateur.** Sur certains postes, Edge est
+  connecté à SharePoint (souvent automatiquement), mais l'outil ne l'atteint pas
+  directement : proxy à configuration automatique (PAC), inspection SSL, ou session liée
+  au réseau du navigateur. Avant, l'outil restait bloqué sur « 🔑 identifiez-vous… ».
+  Désormais :
+  - la cause est dite dans le journal (« ⚠ SharePoint injoignable directement par
+    l'outil : … ») ;
+  - l'outil fait faire ses appels à l'API **par la page SharePoint ouverte dans Edge**,
+    donc avec le même réseau, le même proxy et la même session que vous. Le journal
+    indique « 🌐 … essai en passant par le navigateur », puis « ✅ … l'outil passe par
+    le navigateur ».
+
+  Edge reste alors ouvert, réduit (ou invisible si la session a été retrouvée sans
+  fenêtre), tant que l'outil tourne : **ne fermez pas sa fenêtre**. Si vous la fermez,
+  cliquez de nouveau sur « Se connecter ». Rien n'est contourné : c'est votre page
+  SharePoint qui appelle l'API de son propre site.
+- `🚪 Oublier` efface la session et le profil, pour changer de compte par exemple. Il
+  ferme aussi le navigateur gardé ouvert.
 - **Session expirée pendant un audit** : les communes concernées sont signalées en
   erreur. Il suffit de cliquer de nouveau sur « Se connecter ».
 - **« Téléchargement interdit depuis cet appareil »** : c'est l'**accès conditionnel** de

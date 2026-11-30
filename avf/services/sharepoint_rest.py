@@ -89,7 +89,12 @@ def chemin_serveur(url: str) -> str:
 class ClientSharePoint:
     """Appels en lecture à l'API SharePoint, avec les cookies de la session navigateur."""
 
-    def __init__(self, hote: str, cookies: dict[str, str], delai_s: float = 60, base: str | None = None):
+    def __init__(self, hote: str, cookies: dict[str, str], delai_s: float = 60, base: str | None = None,
+                 transport=None):
+        """``transport`` (facultatif) : ``(méthode, url, en-têtes, données, délai) → (statut, corps,
+        en-têtes)`` — les requêtes passent alors par le navigateur (cf. ``NavigateurPilote.requete``)
+        au lieu d'aller directement à SharePoint."""
+        self.transport = transport
         self.hote = hote.lower()
         self.cookies = dict(cookies)
         self.delai_s = delai_s
@@ -104,9 +109,18 @@ class ClientSharePoint:
     def _echange(self, chemin: str, binaire: bool = False, methode: str = "GET",
                  donnees: bytes | None = None, entetes: dict | None = None) -> tuple[bytes, dict]:
         """Requête à l'API ; renvoie ``(corps, en-têtes de réponse)``."""
+        accept = {"Accept": "application/octet-stream" if binaire else "application/json;odata=nometadata"}
+        if self.transport is not None:
+            statut, corps, reponse = self.transport(methode, f"{self.base}{chemin}", {**accept, **(entetes or {})},
+                                                    donnees, self.delai_s)
+            if statut == 0:
+                raise AuthentificationRequise("session SharePoint absente ou expirée")
+            if statut >= 400:
+                self._erreur(statut, corps.decode("utf-8", errors="replace"), "", chemin)
+            return corps, reponse
         requete = urllib.request.Request(f"{self.base}{chemin}", data=donnees, method=methode, headers={
             "Cookie": "; ".join(f"{k}={v}" for k, v in self.cookies.items()),
-            "Accept": "application/octet-stream" if binaire else "application/json;odata=nometadata",
+            **accept,
             "User-Agent": "AuditValidationFinale",
             **(entetes or {}),
         })
@@ -116,23 +130,27 @@ class ClientSharePoint:
                     raise AuthentificationRequise("session SharePoint absente ou expirée")
                 return reponse.read(), dict(reponse.headers.items())
         except urllib.error.HTTPError as exc:
-            corps = _corps(exc)
-            message = _message_erreur(corps, exc.reason)
-            if exc.code == 403 and "conditionalaccesspolicyenforced" in corps.lower():
-                raise TelechargementInterdit(
-                    f"téléchargement interdit depuis cet appareil par les stratégies de l'organisation "
-                    f"({message})") from None
-            if exc.code == 412:
-                raise VersionModifiee("fichier enregistré par quelqu'un d'autre depuis sa lecture") from None
-            if exc.code == 423 or _est_verrou(message):
-                raise FichierVerrouille(f"fichier verrouillé sur SharePoint ({message or 'ouvert ou extrait'})") from None
-            if exc.code in (401, 403):
-                raise AuthentificationRequise(
-                    "session SharePoint absente ou expirée (ou droits insuffisants sur ce dossier)"
-                ) from None
-            if exc.code == 404:
-                raise FileNotFoundError(f"introuvable sur SharePoint : {chemin}") from None
-            raise OSError(f"SharePoint a répondu {exc.code} : {message}") from None
+            self._erreur(exc.code, _corps(exc), exc.reason, chemin)
+
+    @staticmethod
+    def _erreur(code: int, corps: str, raison, chemin: str):
+        """Réponse d'erreur de SharePoint → exception parlante (lève toujours)."""
+        message = _message_erreur(corps, raison)
+        if code == 403 and "conditionalaccesspolicyenforced" in corps.lower():
+            raise TelechargementInterdit(
+                f"téléchargement interdit depuis cet appareil par les stratégies de l'organisation "
+                f"({message})") from None
+        if code == 412:
+            raise VersionModifiee("fichier enregistré par quelqu'un d'autre depuis sa lecture") from None
+        if code == 423 or _est_verrou(message):
+            raise FichierVerrouille(f"fichier verrouillé sur SharePoint ({message or 'ouvert ou extrait'})") from None
+        if code in (401, 403):
+            raise AuthentificationRequise(
+                "session SharePoint absente ou expirée (ou droits insuffisants sur ce dossier)"
+            ) from None
+        if code == 404:
+            raise FileNotFoundError(f"introuvable sur SharePoint : {chemin}") from None
+        raise OSError(f"SharePoint a répondu {code} : {message}") from None
 
     def _api(self, chemin_serveur: str, ressource: str, suite: str = "") -> str:
         valeur = quote(chemin_serveur.replace("'", "''"), safe="/")
