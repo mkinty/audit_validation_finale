@@ -170,8 +170,9 @@ def conseil_refus(raison: str) -> str:
     return next((c for cle, c in _CONSEILS if cle.lower() in bas), "")
 
 
-def refus_mise_a_jour(echecs: dict[str, str], limite: int = 15) -> list[str]:
-    """Lignes de journal : les ID imm non mis à jour, regroupés par raison (la plus fréquente d'abord)."""
+def refus_mise_a_jour(echecs: dict[str, str], limite: int = 15, nom: str = "ID imm",
+                      quoi: str = "non mis à jour") -> list[str]:
+    """Lignes de journal : les ID non mis à jour, regroupés par raison (la plus fréquente d'abord)."""
     par_raison: dict[str, list[str]] = {}
     for identifiant, raison in echecs.items():
         par_raison.setdefault(raison or "raison inconnue", []).append(identifiant)
@@ -179,7 +180,7 @@ def refus_mise_a_jour(echecs: dict[str, str], limite: int = 15) -> list[str]:
     for raison, ids in sorted(par_raison.items(), key=lambda e: (-len(e[1]), e[0])):
         ids = sorted(ids)
         extrait = ", ".join(ids[:limite]) + (f" … (+{len(ids) - limite})" if len(ids) > limite else "")
-        texte = f"⛔ {nombre(len(ids))} ID imm non mis à jour — {raison}\n   ↳ {extrait}"
+        texte = f"⛔ {nombre(len(ids))} {nom} {quoi} — {raison}\n   ↳ {extrait}"
         conseil = conseil_refus(raison)
         if conseil:
             texte += f"\n   💡 {conseil}"

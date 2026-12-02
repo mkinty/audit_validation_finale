@@ -31,6 +31,10 @@ non valides, avec le **même moteur que complete_excel_files**.
 3. **Audit** : contrôle de chaque ligne de l'onglet **« Audit »**, journal en temps réel,
    arrêt possible. Le rapport s'ouvre en popup à la fin. `💾 HTML`, `📊 Excel` et `📑 CSV`
    l'exportent, puis proposent de l'ouvrir dans le navigateur ou dans Excel.
+   Avec des ID saisis, `🛠️ Mettre à jour les N ID … saisis` les met à jour **sans
+   audit préalable**, avec en option leurs PPT (`🖼 Mettre à jour les PPT`,
+   `⚙️ Règles PPT`). `🧾 Lignes Excel (CSV)` exporte toutes les colonnes de leurs
+   lignes, pour vérifier (voir « Mettre à jour les ID saisis — et leurs PPT »).
 4. **Mise à jour** : `🛠️ Mettre à jour les N ID non valides`, depuis la fenêtre
    principale ou depuis le rapport (toutes les communes, ou seulement la commune
    sélectionnée).
@@ -258,6 +262,105 @@ sont auditées puis mises à jour, par leur ID imm. On les colle séparés par d
   communes entières.
 
 Cela fonctionne aussi en source SharePoint.
+
+## Mettre à jour les ID saisis — et leurs PPT
+
+À côté de `▶ Lancer l'audit`, `🛠️ Mettre à jour les N ID imm saisis` (ou `… ID erreur
+saisis`) met à jour **directement** les ID renseignés par `🆔 ID imm…` ou `🎯 ID erreur…`
+(communes sélectionnées), **sans audit préalable**. Le processus et les règles sont
+ceux de `🛠️ Mettre à jour les ID non valides` (étape 4) :
+- mêmes règles (`⚙️ Réglage des valeurs`, « Date audit » = date du jour) ;
+- mêmes options : simulation, écriture via Excel, ré-audit ;
+- même écriture ligne par ligne, en co-édition ou par l'API SharePoint ;
+- mêmes refus expliqués et même liste « ID en attente ».
+
+Les lignes visées dépendent du type d'ID saisi :
+- **ID imm** : seule la ligne de chaque ID imm (colonne « ID imm ») ;
+- **ID erreur** : **toutes** les lignes de chaque ID erreur (colonne « ID erreur »).
+
+La confirmation le rappelle, et une ligne sous les boutons dit ce qui sera fait.
+
+### PPT d'analyse (`🖼 Mettre à jour les PPT`)
+
+Cochée, cette case met aussi à jour, après l'Excel, le PPT de chaque ID dont la ligne a
+été mise à jour :
+
+- **Quel PPT** : celui dont le nom se termine par `_<ID erreur>.pptx`
+  (`cas_analyse_13001_5.pptx`). On le cherche dans le dossier de la commune
+  `<racine>/Dep<XX>/<commune>`, sous-dossiers compris (`Analyse`…).
+  - La casse est ignorée.
+  - Il n'y a aucune approximation : `cas_analyse_13001_50.pptx`, `…_13001_05.pptx` et
+    `… (1).pptx` ne sont pas le PPT de l'ID erreur 13001_5.
+  - Pour un ID imm, l'ID erreur est lu dans le fichier audit, sur la même ligne.
+  - Plusieurs ID imm du même ID erreur se partagent un seul PPT, traité une fois.
+- **Quoi** : les deux champs de la diapositive d'analyse, remplis **comme `bp_app`**
+  (`⚙️ Règles PPT`, onglet « Analyse & Lien Street View ») :
+  - **Analyse** : le texte de la zone d'analyse est remplacé par la nouvelle valeur.
+    Plusieurs lignes donnent plusieurs paragraphes, avec la mise en forme de la zone.
+    La zone est trouvée sur la diapositive qui porte le libellé « Analyses: » :
+    1. la zone qui contient exactement « Analyse » (template `bp_app` vierge) ;
+    2. sinon la zone déjà écrite (hors libellés du template) ;
+    3. sinon la zone vide juste avant « Lien Street View : » (PPT IA), puis
+       « Rectangle 8 ».
+  - **Lien Street View** : ce qui suit « Lien Street View : » est remplacé par le nouveau
+    lien. Si le lien est un lien hypertexte (« Voir »), son adresse est aussi changée.
+  - Seules les diapositives **de la présentation** sont remplies : les diapositives de
+    template orphelines (`{{JUSTIFICATION}}`) de certains PPT IA restent intactes.
+  - Par défaut, le lien vaut `{Lien Street View}` : la colonne du fichier audit. Comme
+    `bp_app`, une cellule qui porte un lien hypertexte vaut **l'adresse du lien**, pas le
+    texte affiché.
+  - Un champ dont la valeur est **vide pour un ID** (cellule vide, colonne absente) n'est
+    **pas modifié**, et c'est signalé au journal. Le texte `{Lien Street View}` n'est
+    jamais écrit tel quel dans un PPT.
+  - Facultatif (onglet « Autres remplacements ») : des remplacements libres, appliqués
+    ensuite à chaque ligne de texte. Il y a trois façons de chercher :
+    - `contient` : le texte trouvé est remplacé, le reste de la ligne est gardé
+      (`IPE OK` → `IPE KO`) ;
+    - `ligne commençant par` : toute la ligne est remplacée ;
+    - `expression régulière` : `\1`, `\2`… reprennent les groupes.
+- **Variables** des nouvelles valeurs, insérables d'un clic dans le dernier champ utilisé :
+  - `{date}` : date du jour ;
+  - `{commune}` ;
+  - `{id_erreur}` ;
+  - `{id_imm}` ;
+  - `{<nom de colonne>}` : valeur de cette colonne du fichier audit, **après** la mise à
+    jour de l'Excel (`{Remarque}`, `{Lien Street View}`, `{Audit}`, `{Adresse}`…). C'est
+    la première ligne de l'ID erreur qui est lue.
+
+  Une variable inconnue est signalée au journal.
+- `🧪 Tester sur un PPT…` (dans la fenêtre des règles) montre, pour un PPT choisi, chaque
+  champ et ligne **avant / après**, sans rien écrire.
+- **Écriture** : seuls les textes concernés changent. Un remplacement fait dans un seul
+  fragment de texte garde sa mise en forme. Sinon, la ligne prend la mise en forme de son
+  premier fragment. Selon l'emplacement du PPT :
+  - **Dossier local** : un PPT ouvert dans PowerPoint (fichier `~$`) est laissé intact,
+    et la raison est donnée au journal.
+  - **SharePoint, connexion par le navigateur** : le PPT est envoyé seulement si personne
+    ne l'a enregistré entre-temps (sinon il est relu, puis renvoyé). Un PPT extrait ou
+    ouvert est laissé intact.
+  - **SharePoint, accès par adresse** : le dossier ne se parcourt pas, donc les PPT ne
+    peuvent pas être trouvés.
+- En **simulation**, les remplacements sont comptés et rien n'est écrit. Un champ déjà
+  à jour ne change plus rien : un PPT déjà à jour est compté « sans texte à remplacer ».
+  Une zone « Analyse » ou une ligne « Lien Street View : » introuvable est signalée au
+  journal.
+
+Les règles et la case sont conservées dans `config_audit_vf.json` (`regles_ppt`,
+`maj_ppt`). La case cochée sans champ ni remplacement actif, ou avec un champ actif sans valeur,
+est refusée, avec une explication.
+Sans aucune règle Excel active, seuls les PPT sont mis à jour.
+
+### Vérifier : `🧾 Lignes Excel (CSV)`
+
+Ce bouton exporte, pour les ID saisis, **toutes les colonnes et toutes les valeurs** de
+leurs lignes dans les fichiers audit, lues sur la source (version serveur pour
+SharePoint).
+- Le fichier est en CSV `;`, UTF-8, et s'ouvre directement dans Excel.
+- Ses colonnes sont `Commune`, `Fichier audit`, `Ligne Excel`, `ID saisi` et `Statut`,
+  puis toutes les colonnes de l'onglet « Audit ».
+- Un ID absent ou un fichier illisible a sa propre ligne, avec la raison dans `Statut`.
+
+Lancez-le avant puis après une mise à jour pour comparer les valeurs.
 
 ## Identifiant des lignes : l'ID imm
 
@@ -529,6 +632,7 @@ audit_validation_finale/
 ├── avf/                         # l'outil d'audit
 │   ├── chemins.py, config.py    #   config_audit_vf.json (distinct de complete_excel_files)
 │   ├── models/                  #   ColonnesAudit (+ valeurs acceptées) · LigneAudit, Anomalie, IdErreurAudit,
+│   │                            #   ReglesPpt (texte recherché → nouveau texte, variables)
 │   │                            #   AuditCommune, RapportAudit · SourceAudit (local / SharePoint)
 │   ├── services/                #   logique métier, sans Tkinter
 │   │   ├── detection.py         #     communes : détection sous la racine, saisie, vérification
@@ -540,6 +644,8 @@ audit_validation_finale/
 │   │   ├── controle.py          #     4 critères d'une ligne validée, dates en texte
 │   │   ├── audit.py             #     orchestration (threads) → RapportAudit
 │   │   ├── mise_a_jour.py       #     pont vers le moteur sna (règles, date du jour, session Excel)
+│   │   ├── ppt.py               #     PPT *_<ID erreur>.pptx : règles PPT, local ou API SharePoint
+│   │   ├── lignes_excel.py      #     lignes complètes des ID (export CSV, variables des PPT)
 │   │   └── export.py            #     écriture HTML / XLSX / CSV, ouverture
 │   ├── views/                   #   rendu
 │   │   ├── presentation.py      #     formats partagés (nombres, %, états)
@@ -549,6 +655,7 @@ audit_validation_finale/
 │   └── ui/                      #   Tkinter
 │       ├── application.py       #     fenêtre principale
 │       ├── fenetre_rapport.py   #     popup du rapport
+│       ├── dialogue_regles_ppt.py #   règles PPT : Analyse, Lien Street View, remplacements, test
 │       └── composants.py        #     thème, cartes, boutons, dialogues
 ├── sna/                         # moteur de complete_excel_files (cf. PROVENANCE.md)
 └── tests/                       # avf + tests d'origine du moteur (tests/moteur_sna)
@@ -560,7 +667,7 @@ audit_validation_finale/
 .venv\Scripts\python -m pytest
 ```
 
-576 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
+608 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
 critères de validité (dates en texte, casse, valeurs acceptées), audit par ligne et par
 ID, rapport HTML (structure, échappement, données de copie par catégorie), exports
 Excel et CSV, import de listes (txt, csv, xlsx), réactivité de l'interface avec de longues listes (liste réelle de 320 codes INSEE), identification par ID imm (ID erreur partagé par plusieurs logements, doublons, lignes sans ID imm, migration de configuration), audit limité à des ID erreur ou ID imm saisis, connexion SharePoint par le navigateur, audit et mise à jour par l'API (faux serveur SharePoint local : versions, verrous, modification concurrente), source SharePoint (formats de lien, WebDAV, bibliothèque synchronisée,
@@ -571,7 +678,7 @@ conflit, règles personnalisées, identité avec le moteur appelé directement),
 écriture via une **vraie instance Excel** (ignorée sans Excel) — garde-fou anti-blocage, redémarrage, relecture par ID, appels concurrents —, traitement et audit en parallèle, arrêt, et interface
 Tkinter pilotée (détection des communes → audit → popup → « Afficher aussi les validées » →
 copie → mise à jour →
-ré-audit → exports HTML / Excel / CSV).
+ré-audit → exports HTML / Excel / CSV), mise à jour des ID saisis et de leurs PPT (Analyse et Lien Street View comme bp_app, lien hypertexte, valeur vide, variables, fichier ouvert, API SharePoint avec modification concurrente), lignes Excel complètes en CSV.
 
 ## Points d'attention
 

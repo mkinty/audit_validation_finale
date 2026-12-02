@@ -10,7 +10,10 @@ Déroulé, de haut en bas :
     3. audit des 4 colonnes de chaque ligne (threads de fond, journal en temps réel),
        rapport en popup, export HTML / Excel / CSV ;
     4. mise à jour des ID non valides — moteur et règles de
-       complete_excel_files, réglables dans le même constructeur de règles.
+       complete_excel_files, réglables dans le même constructeur de règles ;
+       ou, dès l'étape 3, mise à jour **des ID saisis** (ID imm ou ID erreur), avec
+       en option leurs PPT d'analyse (``cas_analyse_<ID erreur>.pptx``, règles PPT),
+       et export CSV de leurs lignes Excel complètes pour vérifier.
 
 Toute la logique métier est dans ``avf.services`` (et ``sna.services`` pour la
 mise à jour). Les threads de fond ne touchent jamais aux widgets : ils
@@ -49,11 +52,14 @@ from ..services.export import (
 from ..services.mise_a_jour import (
     EcritureSharePointImpossible, groupes_depuis_rapport, mettre_a_jour, preparer_regles,
 )
+from ..services.lignes_excel import bilan_lignes, generer_csv_lignes, lire_communes
+from ..services.ppt import mettre_a_jour_ppts
 from ..views import ids_ignores as ign
 from ..views import presentation as p
 from .composants import (
     DialogueColonnes, DialogueSaisie, ZoneDefilante, bouton, carte, case, champ, configurer_styles,
 )
+from .dialogue_regles_ppt import DialogueReglesPpt
 from .fenetre_rapport import FenetreRapport
 
 SEPARATEUR = "─" * 64
@@ -92,6 +98,7 @@ class Application(tk.Tk):
         self.var_date_du_jour = tk.BooleanVar(value=self.params.date_du_jour)
         self.var_excel = tk.BooleanVar(value=self.params.ecrire_via_excel and self._excel)
         self.var_reauditer = tk.BooleanVar(value=self.params.reauditer)
+        self.var_ppt = tk.BooleanVar(value=self.params.maj_ppt)
 
         self._construire()
         self._restaurer_selection()
@@ -217,14 +224,33 @@ class Application(tk.Tk):
     def _construire_audit(self, parent) -> None:
         c = carte(parent, "3 · Audit et rapport")
         c.pack(fill="x", pady=(8, 0))
-        ligne = c.interieur
-        self.btn_audit = bouton(ligne, "▶  Lancer l'audit", self._lancer_audit, "principal",
+        actions = tk.Frame(c.interieur, bg=Couleurs.FOND_CARTE)
+        actions.pack(fill="x")
+        self.btn_audit = bouton(actions, "▶  Lancer l'audit", self._lancer_audit, "principal",
                                 font=Polices.BOUTON, padx=18, pady=7)
         self.btn_audit.pack(side="left")
-        self.btn_arret = bouton(ligne, "■ Arrêter", self._arreter, "discret", state="disabled")
+        self.btn_arret = bouton(actions, "■ Arrêter", self._arreter, "discret", state="disabled")
         self.btn_arret.pack(side="left", padx=6)
+        # Mise à jour directe des ID saisis (🎯 / 🆔), sans passer par le rapport.
+        tk.Frame(actions, bg=Couleurs.BORDURE, width=1).pack(side="left", fill="y", padx=(10, 12), pady=2)
+        self.btn_maj_ids = bouton(actions, "🛠️  Mettre à jour les ID saisis", self._lancer_maj_ids, "alerte",
+                                  font=("Segoe UI", 10, "bold"), padx=14, pady=8)
+        self.btn_maj_ids.pack(side="left")
+        cadre_ppt = tk.Frame(actions, bg=Couleurs.FOND_PANNEAU2)
+        cadre_ppt.pack(side="left", padx=(8, 0), fill="y")
+        self.case_ppt = case(cadre_ppt, "🖼 Mettre à jour les PPT", self.var_ppt, Couleurs.BLEU_CLAIR,
+                             command=self._sauver_options, bg=Couleurs.FOND_PANNEAU2)
+        self.case_ppt.pack(side="left", padx=(8, 2))
+        self.btn_regles_ppt = bouton(cadre_ppt, "⚙️ Règles PPT", self._ouvrir_regles_ppt, "discret", pady=3)
+        self.btn_regles_ppt.pack(side="left", padx=(0, 4))
+        self.lbl_maj_ids = tk.Label(c.interieur, text="", bg=Couleurs.FOND_CARTE, fg=Couleurs.TEXTE_SECONDAIRE,
+                                    font=Polices.PETIT, anchor="w", justify="left")
+        self.lbl_maj_ids.pack(fill="x", pady=(4, 0))
+
+        ligne = tk.Frame(c.interieur, bg=Couleurs.FOND_CARTE)
+        ligne.pack(fill="x", pady=(8, 0))
         self.btn_rapport = bouton(ligne, "📊 Afficher le rapport", self._afficher_rapport, "succes")
-        self.btn_rapport.pack(side="left", padx=(18, 0))
+        self.btn_rapport.pack(side="left")
         self.btn_export = bouton(ligne, "💾 HTML", lambda: self._exporter("html"))
         self.btn_export.pack(side="left", padx=(6, 0))
         self.btn_export_xlsx = bouton(ligne, "📊 Excel", lambda: self._exporter("xlsx"))
@@ -233,6 +259,8 @@ class Application(tk.Tk):
         self.btn_export_csv.pack(side="left", padx=6)
         self.btn_export_txt = bouton(ligne, "📝 ID non audités (.txt)", self._exporter_ids_ignores)
         self.btn_export_txt.pack(side="left")
+        self.btn_export_lignes = bouton(ligne, "🧾 Lignes Excel (CSV)", self._exporter_lignes)
+        self.btn_export_lignes.pack(side="left", padx=6)
         bouton(ligne, "⚙️ Colonnes auditées", self._configurer_colonnes, "discret").pack(side="right")
         self.lbl_bilan = tk.Label(c, text="", bg=Couleurs.FOND_CARTE, fg=Couleurs.TEXTE_SECONDAIRE,
                                   font=Polices.LABEL, justify="left", anchor="w")
@@ -1008,6 +1036,18 @@ class Application(tk.Tk):
         self._en_fond(f"🩺 Diagnostic de l'écriture — commune {commune.strip().upper()} (rien n'est écrit)…",
                       lambda: diagnostiquer_ecriture(source, commune), fin)
 
+    def _ecriture_pour(self, source: SourceAudit, simulation: bool, parent) -> tuple[bool, bool] | None:
+        """``(via Excel, par l'API)`` pour écrire les fichiers audit, ``None`` si impossible (dit)."""
+        via_excel = self.var_excel.get() and self._excel and not simulation
+        par_api = source.mode == API and not simulation
+        if source.sharepoint and not simulation and not par_api:
+            if not self._excel:
+                messagebox.showerror("Mise à jour", "La mise à jour d'un dossier SharePoint passe par Excel "
+                                     "(co-édition) : Excel / pywin32 sont introuvables sur ce poste.", parent=parent)
+                return None
+            via_excel = True   # jamais de réécriture directe d'un fichier sur le serveur
+        return via_excel, par_api
+
     def _lancer_mise_a_jour(self, communes: list[str] | None = None) -> None:
         if self.occupe:
             return
@@ -1035,14 +1075,10 @@ class Application(tk.Tk):
             return
 
         simulation = self.var_simulation.get()
-        via_excel = self.var_excel.get() and self._excel and not simulation
-        par_api = source.mode == API and not simulation
-        if source.sharepoint and not simulation and not par_api:
-            if not self._excel:
-                messagebox.showerror("Mise à jour", "La mise à jour d'un dossier SharePoint passe par Excel "
-                                     "(co-édition) : Excel / pywin32 sont introuvables sur ce poste.", parent=parent)
-                return
-            via_excel = True   # jamais de réécriture directe d'un fichier sur le serveur
+        ecriture = self._ecriture_pour(source, simulation, parent)
+        if ecriture is None:
+            return
+        via_excel, par_api = ecriture
         nb_ids = sum(len(v) for v in groupes.values())
         conflits = [c.commune for c in self.rapport.communes
                     if c.commune in groupes and any("conflit" in a for a in c.avertissements)]
@@ -1078,32 +1114,245 @@ class Application(tk.Tk):
 
     def _executer_mise_a_jour(self, groupes, regles, source, simulation, via_excel, reauditer) -> None:
         try:
-            bilan = mettre_a_jour(
-                groupes, regles, source.racine, simuler=simulation, via_excel=via_excel, source=source,
-                colonne_id=self.params.colonnes.id_imm,
-                fichier_attente=self.fichier_attente,
-                on_progression=self._progresser,
-                on_etape=lambda c, m: self.journaliser(f"   · {c} — {m}", Couleurs.TEXTE_SECONDAIRE),
-                on_resultat=lambda r: self.journaliser(*_ligne_maj(r)),
-                paralleles=self.params.paralleles,
-                doit_arreter=self._arret.is_set,
-                reprises_verrou=self.params.reprises_verrou,
-                delai_reprise_s=self.params.delai_reprise_s,
-            )
-        except EcritureSharePointImpossible as exc:
-            self.journaliser(f"❌ {exc} — aucune écriture faite.", Couleurs.ERREUR)
-            self.planifier(self._fin_traitement)
-            return
-        except ExcelIndisponible as exc:
-            self.journaliser(f"❌ {exc} — aucune écriture faite. Décochez « Écrire via Excel » pour "
-                             "utiliser la réécriture directe.", Couleurs.ERREUR)
-            self.planifier(self._fin_traitement)
-            return
+            bilan = self._maj_excel(groupes, regles, source, simulation, via_excel, self.params.colonnes.id_imm)
         except Exception as exc:  # noqa: BLE001
-            self.journaliser(f"❌ Mise à jour interrompue : {exc}", Couleurs.ERREUR)
-            self.planifier(self._fin_traitement)
+            self._echec_mise_a_jour(exc)
             return
         self.planifier(lambda: self._fin_mise_a_jour(bilan, reauditer))
+
+    def _maj_excel(self, groupes, regles, source, simulation, via_excel, colonne_id):
+        """Mise à jour des fichiers audit (moteur de complete_excel_files) — thread de fond."""
+        return mettre_a_jour(
+            groupes, regles, source.racine, simuler=simulation, via_excel=via_excel, source=source,
+            colonne_id=colonne_id,
+            fichier_attente=self.fichier_attente,
+            on_progression=self._progresser,
+            on_etape=lambda c, m: self.journaliser(f"   · {c} — {m}", Couleurs.TEXTE_SECONDAIRE),
+            on_resultat=lambda r: self.journaliser(*_ligne_maj(r)),
+            paralleles=self.params.paralleles,
+            doit_arreter=self._arret.is_set,
+            reprises_verrou=self.params.reprises_verrou,
+            delai_reprise_s=self.params.delai_reprise_s,
+        )
+
+    def _echec_mise_a_jour(self, exc: BaseException) -> None:
+        if isinstance(exc, EcritureSharePointImpossible):
+            self.journaliser(f"❌ {exc} — aucune écriture faite.", Couleurs.ERREUR)
+        elif isinstance(exc, ExcelIndisponible):
+            self.journaliser(f"❌ {exc} — aucune écriture faite. Décochez « Écrire via Excel » pour "
+                             "utiliser la réécriture directe.", Couleurs.ERREUR)
+        else:
+            self.journaliser(f"❌ Mise à jour interrompue : {exc}", Couleurs.ERREUR)
+        self.planifier(self._fin_traitement)
+
+    # ── Mise à jour des ID saisis (et de leurs PPT) ───────────────
+    def _ouvrir_regles_ppt(self) -> None:
+        resultat = DialogueReglesPpt(self, self.params.regles_ppt, self.params.colonnes).montrer()
+        if resultat is None:
+            return
+        self.params.regles_ppt = resultat
+        self._sauver()
+        self._maj_etat()
+        self.journaliser(f"🖼 Règles PPT enregistrées — {resultat.nb_actives} champ(s) / remplacement(s) "
+                         "actif(s)", Couleurs.INFO)
+        for resume in resultat.resumes():
+            self.journaliser(f"   🖼 {resume}", Couleurs.TEXTE_SECONDAIRE)
+
+    def _maj_resume_ppt(self, nb_saisis: int) -> None:
+        """Sous les boutons : ce que fera « Mettre à jour les ID saisis »."""
+        if not nb_saisis:
+            self.lbl_maj_ids.config(
+                text="Saisissez des ID (🎯 ID erreur… ou 🆔 ID imm…, étape 2) pour mettre à jour directement "
+                     "leurs lignes — sans audit préalable — avec les règles de l'étape 4.",
+                fg=Couleurs.TEXTE_SECONDAIRE)
+            return
+        par_imm = self.type_cibles == PAR_ID_IMM
+        colonne = self.params.colonnes.id_imm if par_imm else self.params.colonnes.id_erreur
+        nb_excel = len(self._regles_effectives().actives)
+        texte = (f"📗 Excel : {nb_excel} règle(s) de l'étape 4, lignes repérées par « {colonne} »"
+                 + ("" if par_imm else " (toutes les lignes de chaque ID erreur)"))
+        couleur = Couleurs.TEXTE_SECONDAIRE
+        if self.var_ppt.get():
+            regles_ppt = self.params.regles_ppt
+            nb_ppt = regles_ppt.nb_actives
+            champs = [nom for nom, champ in (("Analyse", regles_ppt.analyse), ("Lien Street View", regles_ppt.lien))
+                      if champ.actif]
+            if regles_ppt.actives:
+                champs.append(f"{len(regles_ppt.actives)} remplacement(s)")
+            texte += (f"   ·   🖼 PPT « *_<ID erreur>.pptx » : {', '.join(champs)}" if nb_ppt
+                      else "   ·   🖼 PPT : rien à remplir — ouvrez « ⚙️ Règles PPT »")
+            couleur = Couleurs.BLEU_CLAIR if nb_ppt else Couleurs.AVERTISSEMENT
+        else:
+            texte += "   ·   PPT non modifiés"
+        self.lbl_maj_ids.config(text=texte, fg=couleur)
+
+    def _lancer_maj_ids(self) -> None:
+        """Met à jour les ID saisis (ID imm ou ID erreur) — et, en option, leurs PPT."""
+        if self.occupe or not self._verifier_racine():
+            return
+        nom = self._nom_ids()
+        groupes = {c: ids for c, ids in (self._ids_pour(self._communes_choisies()) or {}).items() if ids}
+        if not groupes:
+            messagebox.showinfo("Mise à jour", "Aucun ID saisi pour les communes sélectionnées : utilisez "
+                                "« 🎯 ID erreur… » ou « 🆔 ID imm… » (étape 2).", parent=self)
+            return
+        regles = self._regles_effectives()
+        maj_ppt = self.var_ppt.get()
+        regles_ppt = self.params.regles_ppt
+        if maj_ppt and (not regles_ppt.a_appliquer or regles_ppt.erreurs()):
+            messagebox.showwarning(
+                "Mise à jour", "« 🖼 Mettre à jour les PPT » est coché, mais "
+                + ("à corriger dans « ⚙️ Règles PPT » :\n" + "\n".join(regles_ppt.erreurs()) if regles_ppt.erreurs()
+                   else "aucun champ (Analyse, Lien Street View) ni remplacement n'est actif : ouvrez "
+                        "« ⚙️ Règles PPT »."), parent=self)
+            return
+        if not regles.actives and not maj_ppt:
+            messagebox.showwarning("Mise à jour", "Aucune règle applicable : ouvrez « ⚙️ Réglage des valeurs » "
+                                   "(étape 4), ou cochez « 🖼 Mettre à jour les PPT ».", parent=self)
+            return
+        source = self._source()
+        simulation = self.var_simulation.get()
+        via_excel = par_api = False
+        if regles.actives:
+            ecriture = self._ecriture_pour(source, simulation, self)
+            if ecriture is None:
+                return
+            via_excel, par_api = ecriture
+        par_imm = self.type_cibles == PAR_ID_IMM
+        colonne = self.params.colonnes.id_imm if par_imm else self.params.colonnes.id_erreur
+        nb_ids = sum(len(v) for v in groupes.values())
+
+        texte = f"Mettre à jour {p.nombre(nb_ids)} {nom} saisi(s) sur {len(groupes)} commune(s) ?\n\n"
+        if regles.actives:
+            texte += (f"📗 Fichier audit — lignes repérées par « {colonne} »"
+                      + ("" if par_imm else " (toutes les lignes de chaque ID erreur)") + " :\n"
+                      + "\n".join(f"   {r.resume()}" for r in regles.actives))
+        else:
+            texte += "📗 Fichier audit : aucune règle active (étape 4) — non modifié."
+        if maj_ppt:
+            texte += ("\n\n🖼 PPT « *_<ID erreur>.pptx » de chaque ID" + (" mis à jour" if regles.actives else "")
+                      + " :\n" + "\n".join(f"   {r}" for r in regles_ppt.resumes()))
+            if source.mode == URL:
+                texte += ("\n   ⚠ dossier accessible par adresse seulement : les PPT ne peuvent pas être "
+                          "trouvés — connectez-vous par le navigateur.")
+        if simulation:
+            texte += "\n\n🔍 Mode simulation : aucun fichier ne sera modifié."
+        else:
+            texte += "\n\n⚠️ Les fichiers " + ("du dossier SharePoint" if source.sharepoint else "d'origine") \
+                + " seront modifiés"
+            if regles.actives:
+                texte += " — Excel : " + _mode_ecriture(par_api, via_excel, self._excel)
+            if maj_ppt:
+                texte += ("\n🖼 Un PPT ouvert par quelqu'un est laissé intact (raison au journal)."
+                          + (" PPT écrits par l'API SharePoint, jamais par-dessus une version enregistrée "
+                             "entre-temps." if source.mode == API else ""))
+        if not messagebox.askyesno("Confirmer la mise à jour des ID saisis", texte, parent=self):
+            return
+
+        self._debut_traitement()
+        self._vider_journal_ui()
+        self.journaliser(f"🛠️ Mise à jour de {p.nombre(nb_ids)} {nom} saisi(s) sur {len(groupes)} commune(s)"
+                         + (" (simulation)" if simulation else ""), Couleurs.INFO)
+        for regle in regles.actives:
+            self.journaliser(f"   ⚙️ {regle.resume()}", Couleurs.TEXTE_SECONDAIRE)
+        if maj_ppt:
+            for resume in regles_ppt.resumes():
+                self.journaliser(f"   🖼 {resume}", Couleurs.TEXTE_SECONDAIRE)
+        if regles.actives and not simulation:
+            self.journaliser("✍ " + _mode_ecriture(par_api, via_excel, self._excel), Couleurs.TEXTE_SECONDAIRE)
+        self.journaliser(SEPARATEUR, Couleurs.SEPARATEUR)
+        threading.Thread(
+            target=self._executer_maj_ids,
+            args=(groupes, regles if regles.actives else None, regles_ppt.copie() if maj_ppt else None,
+                  source, simulation, via_excel, self.var_reauditer.get(), self.type_cibles, colonne, nom),
+            daemon=True,
+        ).start()
+
+    def _executer_maj_ids(self, groupes, regles, regles_ppt, source, simulation, via_excel, reauditer,
+                          type_ids, colonne, nom) -> None:
+        bilan = bilan_ppt = None
+        try:
+            if regles is not None:
+                bilan = self._maj_excel(groupes, regles, source, simulation, via_excel, colonne)
+            if regles_ppt is not None and not self._arret.is_set():
+                if bilan is not None:            # PPT des seuls ID dont l'Excel a été mis à jour
+                    ok = set(bilan.reussis)
+                    groupes_ppt = {c: [i for i in ids if i in ok] for c, ids in groupes.items()}
+                    groupes_ppt = {c: v for c, v in groupes_ppt.items() if v}
+                else:
+                    groupes_ppt = groupes
+                self.journaliser(SEPARATEUR, Couleurs.SEPARATEUR)
+                if groupes_ppt:
+                    self.journaliser(f"🖼 PPT de {p.nombre(sum(len(v) for v in groupes_ppt.values()))} {nom} "
+                                     f"sur {len(groupes_ppt)} commune(s)…", Couleurs.INFO)
+                    bilan_ppt = mettre_a_jour_ppts(
+                        groupes_ppt, regles_ppt, source, self.params.colonnes, type_ids,
+                        ligne_entete=self.params.regles.ligne_entete, simuler=simulation,
+                        paralleles=self.params.paralleles, on_progression=self._progresser,
+                        on_etape=lambda c, m: self.journaliser(f"   · {c} — {m}", Couleurs.TEXTE_SECONDAIRE),
+                        on_resultat=lambda r: self.journaliser(*_ligne_ppt(r)),
+                        doit_arreter=self._arret.is_set,
+                    )
+                else:
+                    self.journaliser("🖼 Aucun PPT à mettre à jour : aucun ID n'a été mis à jour dans l'Excel",
+                                     Couleurs.AVERTISSEMENT)
+        except Exception as exc:  # noqa: BLE001
+            self._echec_mise_a_jour(exc)
+            return
+        self.planifier(lambda: self._fin_mise_a_jour(bilan, reauditer, bilan_ppt, nom))
+
+    def _exporter_lignes(self, chemin: str | None = None, ouvrir: bool | None = None) -> None:
+        """CSV de toutes les colonnes des lignes Excel des ID saisis (vérification des mises à jour)."""
+        if self.occupe or not self._verifier_racine():
+            return
+        groupes = {c: ids for c, ids in (self._ids_pour(self._communes_choisies()) or {}).items() if ids}
+        if not groupes:
+            messagebox.showinfo("Export", "Aucun ID saisi pour les communes sélectionnées.", parent=self)
+            return
+        nom = self._nom_ids()
+        if chemin is None:
+            chemin = filedialog.asksaveasfilename(
+                parent=self, title=f"Lignes Excel des {nom} saisis",
+                initialdir=self.params.dossier_export or None,
+                initialfile=f"lignes_{nom.replace(' ', '_').lower()}_{time.strftime('%Y%m%d_%H%M')}.csv",
+                defaultextension=".csv", filetypes=[FORMATS["csv"]])
+        if not chemin:
+            return
+        self.params.dossier_export = os.path.dirname(chemin)
+        self._sauver()
+        source, params, type_ids = self._source(), self.params, self.type_cibles
+        nb_ids = sum(len(v) for v in groupes.values())
+        self._debut_traitement()
+        self.journaliser(f"🧾 Lecture des lignes Excel de {p.nombre(nb_ids)} {nom} ({len(groupes)} commune(s))…",
+                         Couleurs.INFO)
+
+        def travail() -> None:
+            try:
+                resultats = lire_communes(groupes, source, params.colonnes, type_ids,
+                                          ligne_entete=params.regles.ligne_entete, paralleles=params.paralleles,
+                                          on_progression=self._progresser, doit_arreter=self._arret.is_set)
+                fichier = exporter_texte(chemin, generer_csv_lignes(resultats))
+            except Exception as exc:  # noqa: BLE001
+                self.journaliser(f"❌ Export des lignes impossible : {exc}", Couleurs.ERREUR)
+                self.planifier(self._fin_traitement)
+                return
+            self.planifier(lambda: fin(resultats, fichier))
+
+        def fin(resultats, fichier) -> None:
+            self._fin_traitement()
+            lignes, introuvables, erreurs = bilan_lignes(resultats)
+            self.journaliser(f"🧾 {p.nombre(lignes)} ligne(s) exportée(s) avec toutes leurs colonnes"
+                             + (f" — {p.nombre(introuvables)} {nom} introuvable(s)" if introuvables else "")
+                             + (f" — {erreurs} fichier(s) illisible(s)" if erreurs else "")
+                             + f" : {fichier}", Couleurs.AVERTISSEMENT if introuvables else Couleurs.SUCCES)
+            veut = ouvrir if ouvrir is not None else messagebox.askyesno(
+                "Export terminé", f"{p.nombre(lignes)} ligne(s) exportée(s)"
+                + (f", {p.nombre(introuvables)} {nom} introuvable(s) (statut dans le fichier)" if introuvables else "")
+                + f".\n\n{fichier}\n\nOuvrir le fichier ?", parent=self)
+            if veut:
+                ouvrir_fichier(fichier)
+
+        threading.Thread(target=travail, daemon=True).start()
 
     def _signaler_telechargement_interdit(self, messages) -> bool:
         """Accès conditionnel de l'organisation : une explication claire, une seule fois."""
@@ -1115,51 +1364,79 @@ class Application(tk.Tk):
                                sharepoint_rest.TelechargementInterdit.EXPLICATION, parent=self)
         return True
 
-    def _fin_mise_a_jour(self, bilan, reauditer: bool) -> None:
-        self._signaler_telechargement_interdit(r.message for r in bilan.resultats)
-        mode = " (simulation)" if bilan.simulation else ""
+    def _fin_mise_a_jour(self, bilan, reauditer: bool, bilan_ppt=None, nom: str = "ID imm") -> None:
+        """Bilan de la mise à jour (Excel et/ou PPT), puis ré-audit éventuel."""
+        if bilan is not None:
+            self._signaler_telechargement_interdit(r.message for r in bilan.resultats)
+        simulation = bilan.simulation if bilan is not None else bool(bilan_ppt and bilan_ppt.simulation)
+        mode = " (simulation)" if simulation else ""
         self.journaliser(SEPARATEUR, Couleurs.SEPARATEUR)
-        self.journaliser(
-            f"🎉 {bilan.nb_communes_ok}/{bilan.nb_communes} fichier(s) traité(s) — "
-            f"{p.nombre(bilan.nb_modifications)} modification(s){mode} — {p.duree(bilan.duree)}",
-            Couleurs.SUCCES)
-        if bilan.interrompu:
-            self.journaliser(f"■ Arrêt demandé : {bilan.nb_communes_demandees - bilan.nb_communes} "
-                             "commune(s) non commencée(s), aucun fichier laissé à moitié écrit",
-                             Couleurs.AVERTISSEMENT)
-        if bilan.sans_excel and not bilan.simulation:
-            self.journaliser(f"ℹ Co-édition Excel non utilisée pour certains fichiers : {bilan.sans_excel}",
-                             Couleurs.AVERTISSEMENT)
-        if bilan.echecs:
-            self.journaliser("Pourquoi ces ID imm n'ont pas été mis à jour :", Couleurs.AVERTISSEMENT)
-            for ligne in p.refus_mise_a_jour(bilan.echecs):
-                self.journaliser(ligne, Couleurs.AVERTISSEMENT)
-            self.journaliser(f"⏳ {len(bilan.echecs)} ID non appliqué(s) → liste « ID en attente » "
-                             f"({bilan.nb_en_attente} au total, {self.fichier_attente})",
-                             Couleurs.AVERTISSEMENT)
+        if bilan is not None:
+            self.journaliser(
+                f"🎉 {bilan.nb_communes_ok}/{bilan.nb_communes} fichier(s) traité(s) — "
+                f"{p.nombre(bilan.nb_modifications)} modification(s){mode} — {p.duree(bilan.duree)}",
+                Couleurs.SUCCES)
+            if bilan.interrompu:
+                self.journaliser(f"■ Arrêt demandé : {bilan.nb_communes_demandees - bilan.nb_communes} "
+                                 "commune(s) non commencée(s), aucun fichier laissé à moitié écrit",
+                                 Couleurs.AVERTISSEMENT)
+            if bilan.sans_excel and not bilan.simulation:
+                self.journaliser(f"ℹ Co-édition Excel non utilisée pour certains fichiers : {bilan.sans_excel}",
+                                 Couleurs.AVERTISSEMENT)
+            if bilan.echecs:
+                self.journaliser(f"Pourquoi ces {nom} n'ont pas été mis à jour :", Couleurs.AVERTISSEMENT)
+                for ligne in p.refus_mise_a_jour(bilan.echecs, nom=nom):
+                    self.journaliser(ligne, Couleurs.AVERTISSEMENT)
+                self.journaliser(f"⏳ {len(bilan.echecs)} ID non appliqué(s) → liste « ID en attente » "
+                                 f"({bilan.nb_en_attente} au total, {self.fichier_attente})",
+                                 Couleurs.AVERTISSEMENT)
+        if bilan_ppt is not None:
+            self.journaliser(
+                f"🖼 {p.nombre(bilan_ppt.nb_modifies)} PPT modifié(s){mode} — "
+                f"{p.nombre(bilan_ppt.nb_remplacements)} remplacement(s)"
+                + (f" · {p.nombre(bilan_ppt.nb_inchanges)} sans texte à remplacer" if bilan_ppt.nb_inchanges else "")
+                + f" — {p.duree(bilan_ppt.duree)}", Couleurs.SUCCES)
+            if bilan_ppt.echecs:
+                self.journaliser("Pourquoi ces PPT n'ont pas été mis à jour :", Couleurs.AVERTISSEMENT)
+                for ligne in p.refus_mise_a_jour(bilan_ppt.echecs, nom=nom, quoi="sans PPT mis à jour"):
+                    self.journaliser(ligne, Couleurs.AVERTISSEMENT)
+            for remarque, ppts in bilan_ppt.remarques().items():
+                self.journaliser(f"⚠ {len(ppts)} PPT — {remarque} : {_apercu(ppts, 8)}", Couleurs.AVERTISSEMENT)
+            if bilan_ppt.manquantes:
+                self.journaliser("⚠ Variables inconnues laissées telles quelles dans les PPT : "
+                                 + ", ".join("{" + v + "}" for v in bilan_ppt.manquantes)
+                                 + " — colonne absente du fichier audit ? (⚙️ Règles PPT)", Couleurs.AVERTISSEMENT)
         self._fin_traitement()
 
         def bilan_final():
-            if reauditer and not bilan.simulation and self.rapport is not None:
+            if reauditer and not simulation and self.rapport is not None and bilan is not None:
                 for ligne in p.encore_non_valides(self.rapport, bilan.reussis):
                     self.journaliser(ligne, Couleurs.AVERTISSEMENT)
-            details = (f"\n\n⚠️ {len(bilan.echecs)} ID non appliqué(s) — raisons dans le journal."
-                       if bilan.echecs else "")
-            if bilan.interrompu:
-                details += (f"\n\n■ Arrêté : {bilan.nb_communes_demandees - bilan.nb_communes} "
-                            "commune(s) non commencée(s).")
-            if bilan.simulation:
-                details += "\n\n(simulation : aucun fichier modifié)"
+            lignes = []
+            if bilan is not None:
+                lignes.append(f"✅ {bilan.nb_communes_ok}/{bilan.nb_communes} fichier(s) traité(s)\n"
+                              f"{p.nombre(bilan.nb_modifications)} modification(s)")
+                if bilan.echecs:
+                    lignes.append(f"⚠️ {len(bilan.echecs)} ID non appliqué(s) — raisons dans le journal.")
+                if bilan.interrompu:
+                    lignes.append(f"■ Arrêté : {bilan.nb_communes_demandees - bilan.nb_communes} "
+                                  "commune(s) non commencée(s).")
+            if bilan_ppt is not None:
+                lignes.append(f"🖼 {p.nombre(bilan_ppt.nb_modifies)} PPT modifié(s) — "
+                              f"{p.nombre(bilan_ppt.nb_remplacements)} remplacement(s)"
+                              + (f"\n⚠️ {len(bilan_ppt.echecs)} ID sans PPT mis à jour — raisons dans le journal."
+                                 if bilan_ppt.echecs else ""))
+            if simulation:
+                lignes.append("(simulation : aucun fichier modifié)")
             messagebox.showinfo(
-                "Mise à jour terminée",
-                f"✅ {bilan.nb_communes_ok}/{bilan.nb_communes} fichier(s) traité(s)\n"
-                f"{p.nombre(bilan.nb_modifications)} modification(s){details}",
+                "Mise à jour terminée", "\n\n".join(lignes) or "Rien n'a été fait.",
                 parent=self.fenetre_rapport if (self.fenetre_rapport and self.fenetre_rapport.winfo_exists()) else self,
             )
 
-        if reauditer and not bilan.simulation and bilan.communes_traitees:
+        a_reauditer = bilan.communes_traitees if bilan is not None else []
+        if reauditer and not simulation and a_reauditer:
             self.journaliser("🔁 Ré-audit des communes mises à jour…", Couleurs.INFO)
-            self._lancer_audit(bilan.communes_traitees, apres=bilan_final)
+            self._lancer_audit(a_reauditer, apres=bilan_final)
         else:
             bilan_final()
 
@@ -1203,6 +1480,15 @@ class Application(tk.Tk):
             b.config(state=etat(a_rapport))
         self.btn_export_txt.config(state=etat(bool(ign.nombre(self.ids_ignores, self.rapport))))
         self.btn_maj.config(state=etat(a_rapport and bool(self.rapport and self.rapport.nb_ids_non_valides)))
+        saisis = self._ids_pour(self._communes_choisies()) or {}
+        nb_saisis = sum(len(v) for v in saisis.values())
+        self.btn_maj_ids.config(state=etat(racine_ok and nb_saisis > 0),
+                                text=f"🛠️  Mettre à jour les {p.nombre(nb_saisis)} {self._nom_ids()} saisis"
+                                if nb_saisis else "🛠️  Mettre à jour les ID saisis")
+        self.btn_export_lignes.config(state=etat(racine_ok and nb_saisis > 0))
+        self.case_ppt.config(state=etat(True))
+        self.btn_regles_ppt.config(state=etat(True))
+        self._maj_resume_ppt(nb_saisis)
         self.btn_diag.config(state=etat(racine_ok))
         if a_rapport:
             self.btn_maj.config(text=f"🛠️  Mettre à jour les {p.nombre(self.rapport.nb_ids_non_valides)} "
@@ -1224,6 +1510,7 @@ class Application(tk.Tk):
     def _sauver_options(self) -> None:
         self.params.date_du_jour = self.var_date_du_jour.get()
         self.params.reauditer = self.var_reauditer.get()
+        self.params.maj_ppt = self.var_ppt.get()
         if self._excel:
             self.params.ecrire_via_excel = self.var_excel.get()
         self._sauver()
@@ -1335,3 +1622,17 @@ def _ligne_maj(r: ResultatCommune) -> tuple[str, str]:
         couleur = Couleurs.AVERTISSEMENT
         texte += "\n   ↳ écriture non confirmée dans SharePoint : " + ", ".join(r.ids_non_verifies[:8])
     return texte, couleur
+
+
+def _ligne_ppt(r) -> tuple[str, str]:
+    """Journal : PPT d'une commune."""
+    if not r.modifies and not r.inchanges and r.echecs:
+        raisons = list(dict.fromkeys(r.echecs.values()))
+        return (f"🖼 {r.commune} — aucun PPT mis à jour : {raisons[0]}"
+                + (f" (+{len(raisons) - 1} autre(s) raison(s))" if len(raisons) > 1 else ""),
+                Couleurs.AVERTISSEMENT)
+    texte = (f"🖼 {r.commune} — {len(r.modifies)} PPT modifié(s) · {r.nb_remplacements} remplacement(s)"
+             + (f" · {len(r.inchanges)} sans texte à remplacer" if r.inchanges else "")
+             + (f" · {len(r.echecs)} ID sans PPT mis à jour" if r.echecs else "")
+             + f" · {p.duree(r.duree)}")
+    return texte, Couleurs.AVERTISSEMENT if r.echecs else Couleurs.SUCCES

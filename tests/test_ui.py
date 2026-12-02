@@ -900,3 +900,132 @@ def test_diagnostic_ecriture_au_journal(app, racine, monkeypatch):
     assert "🩺 Diagnostic de l'écriture — commune 13001" in journal
     assert "Excel / pywin32 introuvables" in journal and "CONCLUSION" in journal
     assert open(os.path.join(racine, "Dep13", "13001", "audit_13001.xlsx"), "rb").read() == avant
+
+
+# ── Mise à jour des ID saisis, PPT, lignes Excel complètes ─────────
+def test_mise_a_jour_des_id_imm_saisis_avec_leurs_ppt(app, racine, monkeypatch, dialogues):
+    """Sans audit préalable : la ligne de l'ID imm est mise à jour, puis le PPT de son ID erreur."""
+    from avf.models.regles_ppt import ChampPpt, ReglesPpt
+    from .test_ppt import faire_ppt_champs, formes
+    ppt = os.path.join(racine, "Dep13", "13001", "Analyse", "cas_analyse_13001_5.pptx")
+    faire_ppt_champs(ppt)
+    app.var_racine.set(racine)
+    app._enregistrer_racine()
+    assert str(app.btn_maj_ids["state"]) == "disabled"
+    _saisir_imm(app, monkeypatch, imm("13001", 7))
+    assert str(app.btn_maj_ids["state"]) == "normal" and "1 ID imm saisis" in app.btn_maj_ids["text"]
+    app.params.regles_ppt = ReglesPpt(analyse=ChampPpt(True, "{Audit} ({Auditeur})"),
+                                      lien=ChampPpt(True, "https://maps/{id_imm}"))
+    app.var_ppt.set(True)
+    app._sauver_options()
+    assert charger(app.fichier_config).maj_ppt
+    app._maj_etat()
+    assert "🖼 PPT « *_<ID erreur>.pptx » : Analyse, Lien Street View" in app.lbl_maj_ids["text"]
+
+    app._lancer_maj_ids()
+    attendre(app)
+    attendre(app)                                   # ré-audit des communes mises à jour
+    confirmation = next(m for t, m in dialogues if t == "Confirmer la mise à jour des ID saisis")
+    assert "lignes repérées par « ID imm »" in confirmation and "🖼 PPT" in confirmation
+    complet = module_app.auditer_communes(["13001"], racine).commune("13001")
+    assert imm("13001", 7) not in complet.ids_non_valides and imm("13001", 6) in complet.ids_non_valides
+    f = formes(open(ppt, "rb").read())
+    assert f["Rectangle 8"] == ["OK (Validation en masse)"]          # valeurs après la mise à jour
+    assert f["Lien"] == [f"Lien Street View : https://maps/{imm('13001', 7)}"]
+    journal = app.txt_log.get("1.0", tk.END)
+    assert "🖼 13001 — 1 PPT modifié(s)" in journal and "🖼 1 PPT modifié(s)" in journal
+    fin = next(m for t, m in dialogues if t == "Mise à jour terminée")
+    assert "1 PPT modifié(s)" in fin
+
+
+def test_mise_a_jour_des_id_erreur_saisis_ppt_seulement_en_simulation(app, racine, monkeypatch, dialogues):
+    from avf.models.regles_ppt import ChampPpt, ReglesPpt
+    from .test_ppt import faire_ppt_champs
+    ppt = os.path.join(racine, "Dep13", "13001", "cas_analyse_13001_2.pptx")
+    avant = faire_ppt_champs(ppt)
+    app.var_racine.set(racine)
+    app._enregistrer_racine()
+    _saisir_ids(app, monkeypatch, "13001_2 13001_4")
+    app.params.regles_ppt = ReglesPpt(analyse=ChampPpt(True, "RAS — {id_erreur}"))
+    app.var_ppt.set(True)
+    app.var_simulation.set(True)
+    app._lancer_maj_ids()
+    attendre(app)
+    assert open(ppt, "rb").read() == avant                       # simulation : rien d'écrit
+    journal = app.txt_log.get("1.0", tk.END)
+    assert "toutes les lignes de chaque ID erreur" in next(m for t, m in dialogues if "ID saisis" in t)
+    assert "🖼 1 PPT modifié(s) (simulation)" in journal
+    assert "1 ID erreur sans PPT mis à jour — aucun PPT « *_13001_4.pptx »" in journal
+
+    # Case cochée sans champ actif, ou champ actif sans valeur : refus expliqué
+    app.params.regles_ppt = ReglesPpt()
+    app._lancer_maj_ids()
+    assert any("aucun champ (Analyse, Lien Street View) ni remplacement n'est actif" in m for _, m in dialogues)
+    app.params.regles_ppt = ReglesPpt(analyse=ChampPpt(True, "  "))
+    app._lancer_maj_ids()
+    assert any("Analyse : nouvelle valeur vide" in m for _, m in dialogues)
+
+
+def test_export_des_lignes_excel_des_id(app, racine, monkeypatch, tmp_path):
+    app.var_racine.set(racine)
+    app._enregistrer_racine()
+    _saisir_ids(app, monkeypatch, "13001_5 13001_99")
+    assert str(app.btn_export_lignes["state"]) == "normal"
+    cible = tmp_path / "lignes.csv"
+    app._exporter_lignes(chemin=str(cible), ouvrir=False)
+    attendre(app)
+    lignes = cible.read_text(encoding="utf-8-sig").splitlines()
+    assert lignes[0] == ("Commune;Fichier audit;Ligne Excel;ID saisi;Statut;ID erreur;Adresse;Audit;Date audit;"
+                         "Auditeur;Validation finale;ID imm")
+    assert sum(";13001_5;trouvé;" in l for l in lignes) == 2
+    assert any(";13001_99;absent du fichier audit" in l for l in lignes)
+    assert "🧾 2 ligne(s) exportée(s)" in app.txt_log.get("1.0", tk.END)
+
+
+def test_dialogue_regles_ppt(app, tmp_path, monkeypatch):
+    from avf.models.regles_ppt import ReglesPpt
+    from avf.ui import dialogue_regles_ppt as module
+    from .test_ppt import faire_ppt_champs
+    origine = ReglesPpt.defaut()
+    d = module.DialogueReglesPpt(app, origine)
+    assert len(d.onglets.tabs()) == 2 and d.arbre.get_children() == ()
+    assert not d.var_analyse_actif.get() and d.var_lien.get() == "{Lien Street View}"
+    assert "Aucun champ activé" in d.lbl_champs["text"]
+    # Champ actif sans valeur : signalé, validation refusée
+    d.var_analyse_actif.set(True)
+    d._maj_champs()
+    assert "Analyse : nouvelle valeur vide" in d.lbl_champs["text"]
+    alertes = []
+    monkeypatch.setattr(module.messagebox, "showwarning", lambda *a, **k: alertes.append(a))
+    d._valider()
+    assert d.resultat is None and alertes
+    # Variables insérées dans le dernier champ utilisé (à la fin, hors focus)
+    d.txt_analyse.insert("1.0", "Constat : ")
+    d._viser(d.txt_analyse)
+    d._inserer("Remarque")
+    assert d.txt_analyse.get("1.0", "end-1c") == "Constat : {Remarque}"
+    d.var_lien_actif.set(True)
+    d.var_lien.set("https://maps/")
+    d._viser(d.ent_lien)
+    d._inserer("id_erreur")
+    assert d.var_lien.get() == "https://maps/{id_erreur}"
+    d._maj_champs()
+    assert "✔ À remplir" in d.lbl_champs["text"]
+    # Test sur un PPT : aperçu avant / après, rien d'écrit
+    chemin = tmp_path / "cas_analyse_13001_1.pptx"
+    avant = faire_ppt_champs(str(chemin))
+    d._tester(str(chemin))
+    apercu = [w for w in d.winfo_children() if isinstance(w, module.FenetreApercu)][0]
+    etiquettes = " ".join(w["text"] for w in apercu.winfo_children() if isinstance(w, tk.Label))
+    assert "1 remplacement(s)" in etiquettes                       # {Remarque} sans valeur ici
+    assert "Lien Street View : modifié" in etiquettes and "Analyse : valeur vide" in etiquettes
+    assert chemin.read_bytes() == avant
+    # Remplacement libre facultatif (onglet 2)
+    d._ajouter()
+    d.var_rechercher.set("IPE OK")
+    d.var_remplacer.set("IPE KO")
+    d._valider()
+    assert d.resultat is not None and origine.regles == [] and not origine.analyse.actif   # copie modifiée
+    r = d.resultat
+    assert r.analyse.valeur == "Constat : {Remarque}" and r.lien.valeur == "https://maps/{id_erreur}"
+    assert [x.rechercher for x in r.regles] == ["IPE OK"]

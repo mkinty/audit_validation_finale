@@ -15,6 +15,9 @@
     reauditer       → ré-auditer les communes mises à jour pour rafraîchir le rapport
     dossier_export  → dernier dossier d'export du rapport HTML
     paralleles      → communes lues / préparées en même temps (threads, 1 à 16)
+    regles_ppt      → règles de mise à jour des PPT d'analyse (texte à remplacer →
+                      nouveau texte, cf. ``models.regles_ppt``)
+    maj_ppt         → « Mettre à jour les PPT » coché (mise à jour des ID saisis)
 
 Un fichier absent ou illisible redonne les valeurs par défaut ; une clé
 manquante est complétée par sa valeur par défaut.
@@ -30,6 +33,7 @@ from sna.models.regles import ReglesConfig
 
 from .chemins import CONFIG_FILE
 from .models.colonnes import ColonnesAudit
+from .models.regles_ppt import ReglesPpt
 
 PARALLELES_DEFAUT = 4
 PARALLELES_MAX = 16
@@ -52,6 +56,8 @@ class Parametres:
     paralleles: int = PARALLELES_DEFAUT
     reprises_verrou: int = 3          # nouveaux essais d'un fichier ouvert par quelqu'un
     delai_reprise_s: int = 60         # secondes entre deux essais
+    regles_ppt: ReglesPpt = field(default_factory=ReglesPpt.defaut)
+    maj_ppt: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -70,6 +76,8 @@ class Parametres:
             "paralleles": self.paralleles,
             "reprises_verrou": self.reprises_verrou,
             "delai_reprise_s": self.delai_reprise_s,
+            "regles_ppt": self.regles_ppt.to_dict(),
+            "maj_ppt": self.maj_ppt,
         }
 
     @staticmethod
@@ -92,6 +100,8 @@ class Parametres:
             paralleles=_paralleles(data.get("paralleles", defaut.paralleles)),
             reprises_verrou=_entier(data.get("reprises_verrou"), defaut.reprises_verrou, 0, 20),
             delai_reprise_s=_entier(data.get("delai_reprise_s"), defaut.delai_reprise_s, 5, 900),
+            regles_ppt=ReglesPpt.from_dict(data.get("regles_ppt")),
+            maj_ppt=bool(data.get("maj_ppt", defaut.maj_ppt)),
         )
         # Identifiant des mises à jour : l'ID imm (unique par ligne), plus l'ID erreur.
         # Ancienne configuration : la colonne ID erreur personnalisée était celle des règles.
