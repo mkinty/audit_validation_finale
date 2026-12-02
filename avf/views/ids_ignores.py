@@ -1,9 +1,10 @@
 """Liste texte des ID saisis qui n'ont pas pu être audités, pour les rechercher à part.
 
-Quatre raisons, une section chacune :
+Cinq raisons, une section chacune :
 
 1. la commune de l'ID n'a pas de dossier ``<racine>/Dep<XX>/<commune>`` (refusé dès la saisie) ;
 2. code INSEE saisi sans numéro d'ID (ID erreur seulement) ;
+2 bis. ID imm de format non reconnu (``ID-58``, ``IMB/0411/X/1``…) ;
 3. le fichier audit de la commune n'a pas pu être lu (absent, onglet manquant…) ;
 4. l'ID est absent du fichier audit de sa commune.
 
@@ -30,10 +31,11 @@ class IdsIgnores:
     nom: str = "ID"                                                # « ID imm » ou « ID erreur »
     sans_dossier: dict[str, list[str]] = field(default_factory=dict)   # commune → ID
     codes_sans_id: list[str] = field(default_factory=list)
+    non_reconnus: list[str] = field(default_factory=list)          # ID imm mal formés
 
     @property
     def nombre(self) -> int:
-        return sum(len(v) for v in self.sans_dossier.values()) + len(self.codes_sans_id)
+        return sum(len(v) for v in self.sans_dossier.values()) + len(self.codes_sans_id) + len(self.non_reconnus)
 
 
 def sections(ignores: IdsIgnores | None, rapport: RapportAudit | None) -> list[tuple[str, list[tuple[str, ...]]]]:
@@ -46,6 +48,9 @@ def sections(ignores: IdsIgnores | None, rapport: RapportAudit | None) -> list[t
     if ignores and ignores.codes_sans_id:
         resultat.append(("Code INSEE saisi sans numéro d'ID (format <insee>_<numéro>)",
                          [(c, c, "pas de numéro") for c in ignores.codes_sans_id]))
+    if ignores and ignores.non_reconnus:
+        resultat.append(("Format non reconnu (attendu : ID-<INSEE><numéro> ou IMB/<INSEE>/…)",
+                         [(i, "", "format non reconnu — commune introuvable") for i in ignores.non_reconnus]))
     if rapport is not None and rapport.par_ids:
         illisibles = [(i, c.commune, c.message, c.chemin) for c in rapport.communes if not c.lisible
                       for i in (c.ids_demandes or [])]

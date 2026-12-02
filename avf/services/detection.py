@@ -112,6 +112,7 @@ class SaisieIds:
     groupes: dict[str, list[str]] = field(default_factory=dict)    # communes trouvées → ID
     absents: dict[str, list[str]] = field(default_factory=dict)    # communes sans dossier → ID
     codes_sans_id: list[str] = field(default_factory=list)         # « 13001 » saisi sans « _n »
+    non_reconnus: list[str] = field(default_factory=list)          # ID imm mal formés (« ID-58 »…)
     trouvees: list[CommuneDetectee] = field(default_factory=list)
 
     @property
@@ -123,19 +124,41 @@ class SaisieIds:
         return [i for v in self.groupes.values() for i in v]
 
 
-# ID imm : « ID- » + code INSEE (5 caractères, Corse 2A/2B comprise) + numéro.
-_MOTIF_ID_IMM = re.compile(r"(?<![0-9A-Z])ID-((?:2[AB]\d{3})|\d{5})[0-9A-Z]+(?![0-9A-Z])")
+# ID imm, deux formes (code INSEE à 5 caractères, Corse 2A/2B comprise) :
+#   - « ID- » + INSEE + numéro ............ ID-58006000005V   → 58006
+#   - « IMB/ » + INSEE + « / » + suite .... IMB/04112/X/04L6  → 04112 (entre le 1er et le 2e « / »)
+_INSEE = r"(2[AB]\d{3}|\d{5})"
+_MOTIF_ID_IMM = re.compile(rf"(?<![0-9A-Z/])(?:ID-{_INSEE}[0-9A-Z]+|IMB/{_INSEE}(?:/[0-9A-Z]+)+)(?![0-9A-Z/])")
+FORMATS_ID_IMM = "ID-58006000005V ou IMB/04112/X/04L6"
+_SEPARATEURS = re.compile(r"[\s,;|]+")
 
 
 def extraire_ids_imm(texte: str) -> list[str]:
-    """ID imm d'un texte libre (``ID-58006000005V``…), en majuscules, sans doublon, dans l'ordre."""
+    """ID imm d'un texte libre (``ID-58006000005V``, ``IMB/04112/X/04L6``…), en majuscules, sans
+    doublon, dans l'ordre."""
     return list(dict.fromkeys(m.group(0) for m in _MOTIF_ID_IMM.finditer((texte or "").upper())))
 
 
 def insee_de_id_imm(id_imm: str) -> str:
-    """Code commune d'un ID imm : les 5 caractères après « ID- » (``ID-2B030000006D`` → ``2B030``)."""
+    """Code commune d'un ID imm : les 5 caractères après « ID- » (``ID-2B030000006D`` → ``2B030``),
+    ou ceux entre le premier et le deuxième « / » (``IMB/04112/X/04L6`` → ``04112``)."""
     m = _MOTIF_ID_IMM.fullmatch("".join(str(id_imm or "").split()).upper())
-    return m.group(1) if m else ""
+    return (m.group(1) or m.group(2)) if m else ""
+
+
+def format_id_imm(id_imm: str) -> str:
+    """« IMB/ », « ID- » ou « » (non reconnu) : deux ID de formats différents ne se comparent pas."""
+    cle = "".join(str(id_imm or "").split()).upper()
+    return "IMB/" if cle.startswith("IMB/") else "ID-" if cle.startswith("ID-") else ""
+
+
+def ids_imm_non_reconnus(texte: str) -> list[str]:
+    """Morceaux saisis qui ressemblent à un ID imm mal formé (``ID-58``, ``IMB/0411/X/1``,
+    ``IMB/04112``…) : signalés au lieu d'être ignorés en silence. Les mots sans chiffre
+    (en-tête « ID imm ») et les ID reconnus sont écartés."""
+    reste = _MOTIF_ID_IMM.sub(" ", (texte or "").upper())
+    return list(dict.fromkeys(t for t in _SEPARATEURS.split(reste)
+                              if any(ch.isdigit() for ch in t) and t.startswith(("ID", "IMB"))))
 
 
 def grouper_ids_imm(ids: Iterable[str]) -> dict[str, list[str]]:
@@ -156,11 +179,12 @@ def verifier_ids(racine: str, texte: str, existe: Callable[[str], bool] = os.pat
     désigne la commune, donc le dossier ``<racine>/Dep<XX>/<insee>``. Les codes
     INSEE saisis seuls sont remontés à part : sans numéro, aucune ligne à auditer.
     """
-    if type_ids == "id_imm":     # ID imm : la commune est dans les 5 caractères après « ID- »
-        saisie = SaisieIds()
+    if type_ids == "id_imm":     # ID imm : commune après « ID- » ou entre « IMB/ » et le « / » suivant
+        saisie = SaisieIds(non_reconnus=ids_imm_non_reconnus(texte or ""))
         groupes = grouper_ids_imm(extraire_ids_imm(texte or ""))
     else:
-        saisie = SaisieIds(codes_sans_id=codes_sans_id(texte or ""))
+        # Un ID imm collé par erreur (IMB/04112/X/1) n'est pas un « code INSEE sans numéro ».
+        saisie = SaisieIds(codes_sans_id=codes_sans_id(_MOTIF_ID_IMM.sub(" ", (texte or "").upper())))
         groupes = groupes_depuis_texte(texte or "")
     verification = verifier_communes(racine, list(groupes), existe)
     saisie.trouvees = verification.trouvees

@@ -217,11 +217,21 @@ Le plus long blocage de l'interface mesuré est de 0,13 s.
 ## Audit de quelques ID erreur
 
 `🎯 ID erreur…` (étape 2) audite seulement les ID erreur collés, au lieu des communes
-entières. **`🆔 ID imm…`** fait de même avec des ID imm (`ID-58006000005V`) : la commune
-est donnée par les **5 caractères après « ID- »** (`58006`, ou `2B030` pour
-`ID-2B030000006D`). Les minuscules sont acceptées et un en-tête « ID imm » collé avec les
-valeurs est ignoré. Un ID imm absent du fichier de sa commune est signalé, car il peut se
-trouver dans le fichier d'une autre commune. Dans les deux cas, seules les lignes saisies
+entières. **`🆔 ID imm…`** fait de même avec des ID imm. Leur commune est donnée par leur
+code INSEE, et deux formes sont reconnues, mélangeables dans une même saisie :
+
+| Forme | Exemple | Code INSEE |
+|---|---|---|
+| `ID-<INSEE><numéro>` | `ID-58006000005V`, `ID-2B030000006D` | les **5 caractères après « ID- »** : `58006`, `2B030` |
+| `IMB/<INSEE>/<…>` | `IMB/04112/X/04L6` | entre le **1er et le 2e « / »** : `04112` |
+
+Les minuscules sont acceptées et un en-tête « ID imm » collé avec les valeurs est ignoré.
+Un ID imm mal formé (`ID-58`, `IMB/0411/X/1`, `IMB/04112`) n'est pas ignoré en silence :
+il est signalé à la saisie et listé dans `📝 ID non audités (.txt)` (« format non
+reconnu »). Un ID imm absent du fichier de sa commune est signalé, car il peut se trouver
+dans le fichier d'une autre commune. Le diagnostic (ID proche, longueur inhabituelle)
+compare un ID `IMB/…` aux seuls `IMB/…` du fichier, et un `ID-…` aux seuls `ID-…`. Si le
+fichier n'emploie que l'autre forme, c'est indiqué (« aucun ID imm au format… »). Dans les deux cas, seules les lignes saisies
 sont auditées puis mises à jour, par leur ID imm. On les colle séparés par des espaces, des virgules ou des retours à la ligne :
 `13001_2, 13001_15  2a004_1`.
 
@@ -667,7 +677,7 @@ audit_validation_finale/
 .venv\Scripts\python -m pytest
 ```
 
-608 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
+614 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
 critères de validité (dates en texte, casse, valeurs acceptées), audit par ligne et par
 ID, rapport HTML (structure, échappement, données de copie par catégorie), exports
 Excel et CSV, import de listes (txt, csv, xlsx), réactivité de l'interface avec de longues listes (liste réelle de 320 codes INSEE), identification par ID imm (ID erreur partagé par plusieurs logements, doublons, lignes sans ID imm, migration de configuration), audit limité à des ID erreur ou ID imm saisis, connexion SharePoint par le navigateur, audit et mise à jour par l'API (faux serveur SharePoint local : versions, verrous, modification concurrente), source SharePoint (formats de lien, WebDAV, bibliothèque synchronisée,

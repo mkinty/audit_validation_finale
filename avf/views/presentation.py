@@ -124,6 +124,7 @@ _CAUSES = (
     ("présent dans la colonne", "dans l'autre colonne d'identifiant"),
     ("proche dans le fichier", "faute de frappe probable (ID proche)"),
     ("longueur inhabituelle", "longueur inhabituelle (mal saisi ou tronqué)"),
+    ("» dans ce fichier : ils y sont écrits autrement", "format absent du fichier (ID-… / IMB/…)"),
 )
 
 

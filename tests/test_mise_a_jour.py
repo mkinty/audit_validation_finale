@@ -316,6 +316,23 @@ def test_id_erreur_partage_seule_la_ligne_non_valide_est_modifiee(tmp_path):
     assert auditer_communes(["38071"], racine).commune("38071").complete
 
 
+def test_mise_a_jour_par_id_imm_au_format_imb(tmp_path):
+    """IMB/04112/X/04L6 : même ciblage ligne par ligne que ID-…, saisie en minuscules comprise."""
+    from avf.services.detection import verifier_ids
+    racine = str(tmp_path)
+    chemin = ecrire_audit(os.path.join(racine, "Dep04", "04112", "audit_04112.xlsx"), [
+        ["04112_7", "a", "OK", datetime(2026, 3, 1), "Alice", "OK", "IMB/04112/X/04L6"],
+        ["04112_7", "b", None, None, None, None, "IMB/04112/X/04L7"],
+    ])
+    saisie = verifier_ids(racine, "imb/04112/x/04l7", type_ids="id_imm")
+    assert saisie.groupes == {"04112": ["IMB/04112/X/04L7"]}
+    regles = preparer_regles(ReglesConfig.defaut(), aujourd_hui=date(2026, 11, 27))
+    bilan = mettre_a_jour(saisie.groupes, regles, racine, colonne_id=IMM)
+    assert bilan.reussis == ["IMB/04112/X/04L7"] and bilan.resultats[0].nb_lignes == 1
+    a, b = _valeurs(chemin)
+    assert a["Auditeur"] == "Alice" and (b["Audit"], b["Auditeur"]) == ("OK", "Validation en masse")
+
+
 def test_par_id_erreur_toutes_les_lignes_seraient_touchees(tmp_path):
     """Témoin : ce que faisait l'identification par ID erreur sur le même fichier."""
     racine = str(tmp_path)

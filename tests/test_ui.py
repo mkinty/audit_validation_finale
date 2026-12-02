@@ -827,6 +827,20 @@ def _saisir_imm(app, monkeypatch, texte):
     attendre(app)
 
 
+def test_saisie_d_id_imm_au_format_imb(app, racine, monkeypatch, dialogues, tmp_path):
+    app.var_racine.set(racine)
+    app._enregistrer_racine()
+    _saisir_imm(app, monkeypatch, "ID imm\nimb/13001/x/0007\nIMB/1300/X/1 ID-58")
+    assert app.liste_com.codes == ["13001"] and app.ids_cibles == {"13001": ["IMB/13001/X/0007"]}
+    message = next(m for _, m in dialogues if "format non reconnu" in m)
+    assert "2 ID imm de format non reconnu (attendu : ID-58006000005V ou IMB/04112/X/04L6)" in message
+    assert "⚠ 2 ID imm de format non reconnu ignoré(s)" in app.txt_log.get("1.0", tk.END)
+    assert app.ids_ignores.non_reconnus == ["IMB/1300/X/1", "ID-58"]
+    # Rien d'exploitable : le format attendu est rappelé
+    _saisir_imm(app, monkeypatch, "IMB/1300/X/1")
+    assert any("format attendu : ID-58006000005V ou IMB/04112/X/04L6" in m for _, m in dialogues)
+
+
 def test_id_imm_audit_et_mise_a_jour_d_un_seul_logement(app, racine, monkeypatch, dialogues):
     """13001_5 couvre deux logements : on ne met à jour que celui de la ligne 7."""
     app.var_racine.set(racine)

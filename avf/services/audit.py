@@ -197,7 +197,7 @@ def auditer_commune(
                 f"{len(resultat.ids_introuvables)} {nature} introuvable(s) dans le fichier : "
                 + ", ".join(resultat.ids_introuvables)
                 + (" — un ID imm peut se trouver dans le fichier d'une autre commune que celle de son "
-                   "préfixe" if type_ids == PAR_ID_IMM else "")
+                   "code INSEE" if type_ids == PAR_ID_IMM else "")
             )
     resultat.ids = regrouper_par_id(controler(lignes, colonnes))
     resultat.avertissements.extend(_qualite_identifiants(resultat, colonnes))
@@ -231,15 +231,26 @@ def diagnostiquer_introuvables(introuvables: Sequence[str], lignes_fichier: Sequ
     autre: dict[str, int] = {}
     for l in lignes_fichier:
         autre.setdefault(normaliser_id(l.id_erreur if par_imm else l.id_imm), l.ligne)
-    par_longueur: dict[int, list[str]] = {}
+    from .detection import format_id_imm
+    # ID imm : deux formes (ID-58006000005V, IMB/04112/X/04L6) qui ne se comparent pas entre elles
+    # (longueurs différentes) : proches et longueur habituelle sont cherchés dans la même forme.
+    forme = format_id_imm if par_imm else (lambda _i: "")
+    par_forme: dict[str, dict[int, list[str]]] = {}
     for i in index:
-        par_longueur.setdefault(len(i), []).append(i)
-    longueur_habituelle = max(par_longueur, key=lambda n: len(par_longueur[n])) if par_longueur else 0
+        par_forme.setdefault(forme(i), {}).setdefault(len(i), []).append(i)
 
     diagnostics = {}
     for i in introuvables:
         if i in autre:
             diagnostics[i] = f"présent dans la colonne « {autre_nom} » (ligne {autre[i]}), pas dans « {nom} »"
+            continue
+        par_longueur = par_forme.get(forme(i), {})
+        longueur_habituelle = max(par_longueur, key=lambda n: len(par_longueur[n])) if par_longueur else 0
+        if par_imm and forme(i) and not par_longueur and index:
+            exemple = next(iter(index))
+            diagnostics[i] = (f"aucun {nom} au format « {forme(i)}… » dans ce fichier : ils y sont écrits "
+                              f"autrement (ex. {exemple}, ligne {index[exemple]}) — même immeuble sous un "
+                              f"autre identifiant ? (absent des {len(lignes_fichier)} lignes)")
             continue
         proches = [c for n in (len(i) - 1, len(i), len(i) + 1) for c in par_longueur.get(n, ())
                    if _a_un_caractere(i, c)] if par_imm else []     # ID erreur : 13001_9 / 13001_99 légitimes

@@ -132,6 +132,88 @@ def test_insee_d_un_id_imm():
         "58006": ["ID-58006000005V", "ID-58006000005S"], "2B030": ["ID-2B030000006D"]}
 
 
+def test_id_imm_au_format_imb():
+    """IMB/04112/X/04L6 : le code INSEE est entre le premier et le deuxième « / »."""
+    from avf.services.detection import (extraire_ids_imm, format_id_imm, grouper_ids_imm, ids_imm_non_reconnus,
+                                        insee_de_id_imm)
+    assert insee_de_id_imm("IMB/04112/X/04L6") == "04112"
+    assert insee_de_id_imm(" imb/2a004/c/0001 ") == "2A004" and insee_de_id_imm("IMB/97411/S/AB12") == "97411"
+    for mauvais in ("IMB/04112", "IMB/0411/X/1", "IMB/041123/X/1", "IMB/04112/", "XIMB/04112/X/1", "IMB/04112//1"):
+        assert insee_de_id_imm(mauvais) == "", mauvais
+    assert format_id_imm("IMB/04112/X/04L6") == "IMB/" and format_id_imm("ID-58006000005V") == "ID-"
+    texte = ("ID imm\nIMB/04112/X/04L6, imb/04112/x/04l7;ID-58006000005V\tIMB/04112/X/04L6 "
+             "IMB/0411/X/1 ID-58 C:/x/Dep13/13001/audit_13001.xlsx 13001")
+    assert extraire_ids_imm(texte) == ["IMB/04112/X/04L6", "IMB/04112/X/04L7", "ID-58006000005V"]
+    assert grouper_ids_imm(extraire_ids_imm(texte)) == {
+        "04112": ["IMB/04112/X/04L6", "IMB/04112/X/04L7"], "58006": ["ID-58006000005V"]}
+    assert ids_imm_non_reconnus(texte) == ["IMB/0411/X/1", "ID-58"]      # signalés, pas ignorés en silence
+
+
+def test_saisie_d_id_imm_imb_et_id_erreur(racine):
+    from avf.views import ids_ignores as ign
+    s = verifier_ids(racine, "IMB/13001/X/0007 ID-1300100000AB IMB/99999/X/1 IMB/130/X/1", type_ids="id_imm")
+    assert s.groupes == {"13001": ["IMB/13001/X/0007", "ID-1300100000AB"]}
+    assert s.absents == {"99999": ["IMB/99999/X/1"]} and s.non_reconnus == ["IMB/130/X/1"]
+    texte = ign.generer_texte(ign.IdsIgnores("ID imm", s.absents, [], s.non_reconnus), None)
+    assert "IMB/130/X/1\t\tformat non reconnu" in texte and "· 1 : Format non reconnu" in texte
+    # Mode ID erreur : un ID imm IMB collé n'est pas pris pour un code INSEE sans numéro
+    s = verifier_ids(racine, "13001_2 IMB/13001/X/0007 2A004", type_ids="id_erreur")
+    assert s.groupes == {"13001": ["13001_2"]} and s.codes_sans_id == ["2A004"]
+
+
+def test_audit_et_diagnostic_d_id_imm_imb(tmp_path):
+    racine = str(tmp_path)
+    ecrire_audit(f"{racine}/Dep04/04112/audit_04112.xlsx", [
+        ["04112_1", "a", "OK", "01/01/2026", "Al", "OK", "IMB/04112/X/04L6"],
+        ["04112_2", "b", None, None, None, None, "IMB/04112/X/04L7"],
+        ["04112_3", "c", None, None, None, None, "IMB/04113/X/0001"],       # code d'une autre commune
+    ])
+    ecrire_audit(f"{racine}/Dep04/04113/audit_04113.xlsx", [
+        ["04113_1", "a", None, None, None, None, "ID-0411300000AB"],        # fichier à l'ancien format
+    ])
+    saisis = {"04112": ["IMB/04112/X/04L7", "IMB/04113/X/0001", "IMB/04112/X/04L8", "IMB/04112/X/1"],
+              "04113": ["IMB/04113/X/0002"]}
+    r = auditer_communes(["04112", "04113"], racine, ids=saisis, type_ids="id_imm")
+    c = r.commune("04112")
+    assert c.ids_non_valides == ["IMB/04112/X/04L7", "IMB/04113/X/0001"] and [l.ligne for l in c.lignes] == [3, 4]
+    assert any("au code d'une autre commune" in a and "IMB/04113/X/0001" in a for a in c.avertissements)
+    d = c.diagnostic_introuvables
+    assert d["IMB/04112/X/04L8"].startswith("ID imm proche dans le fichier : IMB/04112/X/04L6 (ligne 2)")
+    assert d["IMB/04112/X/1"].startswith("longueur inhabituelle : 13 caractères, 16 pour les ID imm")
+    d2 = r.commune("04113").diagnostic_introuvables["IMB/04113/X/0002"]
+    assert d2.startswith("aucun ID imm au format « IMB/… » dans ce fichier") and "ID-0411300000AB" in d2
+    assert "1 format absent du fichier (ID-… / IMB/…)" in p.causes_introuvables(r)
+
+
+def test_mise_a_jour_et_lignes_excel_d_id_imm_imb(tmp_path):
+    """Chaîne complète au format IMB : mise à jour Excel, PPT de l'ID erreur, export CSV."""
+    import os
+    from avf.models.audit import PAR_ID_IMM
+    from avf.models.colonnes import ColonnesAudit
+    from avf.models.regles_ppt import ChampPpt, ReglesPpt
+    from avf.models.source import LOCAL, SourceAudit
+    from avf.services.lignes_excel import generer_csv_lignes, lire_communes
+    from avf.services.ppt import mettre_a_jour_ppts
+    from .test_ppt import faire_ppt_champs, formes
+    racine = str(tmp_path)
+    ecrire_audit(f"{racine}/Dep04/04112/audit_04112.xlsx", [
+        ["04112_1", "a", None, None, None, None, "IMB/04112/X/04L6", "RAS"],
+    ], entetes=["ID erreur", "Adresse", "Audit", "Date audit", "Auditeur", "Validation finale", "ID imm",
+                "Remarque"])
+    ppt = os.path.join(racine, "Dep04", "04112", "Analyse", "cas_analyse_04112_1.pptx")
+    faire_ppt_champs(ppt)
+    s = verifier_ids(racine, "imb/04112/x/04l6", type_ids="id_imm")
+    assert s.groupes == {"04112": ["IMB/04112/X/04L6"]}
+    source = SourceAudit(LOCAL, racine)
+    regles = ReglesPpt(analyse=ChampPpt(True, "{Remarque} — {id_imm}"))
+    bilan = mettre_a_jour_ppts(s.groupes, regles, source, ColonnesAudit(), PAR_ID_IMM)
+    assert bilan.nb_modifies == 1
+    with open(ppt, "rb") as f:
+        assert formes(f.read())["Rectangle 8"] == ["RAS — IMB/04112/X/04L6"]
+    csv_ = generer_csv_lignes(lire_communes(s.groupes, source, ColonnesAudit(), PAR_ID_IMM))
+    assert ";IMB/04112/X/04L6;trouvé;04112_1;a;" in csv_
+
+
 def test_saisie_d_id_imm_regroupee_par_commune(racine):
     s = verifier_ids(racine, f"{imm('13001', 3)} {imm('13001', 6)}\n{imm('2A004', 2)} ID-9999900000AB",
                      type_ids="id_imm")
