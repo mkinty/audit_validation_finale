@@ -30,35 +30,39 @@ from . import presentation as p
 
 
 def entetes_lignes(rapport: RapportAudit) -> list[str]:
+    """En-têtes du détail : les colonnes de valeurs sont celles du rapport (les quatre
+    contrôlées, ou celles des règles de la dernière mise à jour)."""
     c = rapport.colonnes
     return [
         "Département", "Commune", c.id_imm, rapport.colonne_id, "Ligne", "Statut",
-        c.audit, c.date_audit, c.auditeur, c.validation, "Motifs", "Fichier",
+        *rapport.colonnes_affichees, "Motifs", "Fichier",
     ]
 
 
 def lignes_detail(rapport: RapportAudit, categorie: str = TOUTES) -> list[list]:
     """Lignes du détail : une par ligne auditée de la catégorie, une par commune en échec."""
     lignes = []
+    affichees = rapport.colonnes_affichees
+    vides = [""] * len(affichees)
     for c in rapport.communes:
         if not c.lisible:
             e = p.etat(c)
             lignes.append([f"Dep{c.departement}", c.commune, "", "", None, e.libelle,
-                           "", "", "", "", c.message, c.chemin])
+                           *vides, c.message, c.chemin])
             continue
         for l in c.lignes_de(categorie):
-            lignes.append(_ligne(c, l))
+            lignes.append(_ligne(c, l, rapport))
         for i in c.ids_introuvables:          # audit par ID : ID saisi absent du fichier
             id_imm, id_erreur = (i, "") if c.type_ids == "id_imm" else ("", i)
             lignes.append([f"Dep{c.departement}", c.commune, id_imm, id_erreur, None, "ID introuvable",
-                           "", "", "", "", c.diagnostic(i), c.chemin])
+                           *vides, c.diagnostic(i), c.chemin])
     return lignes
 
 
-def _ligne(c: AuditCommune, l: LigneAudit) -> list:
+def _ligne(c: AuditCommune, l: LigneAudit, rapport: RapportAudit) -> list:
     return [
         f"Dep{c.departement}", c.commune, l.id_imm, l.id_erreur, l.ligne, p.etat_ligne(l).libelle,
-        l.audit, l.date_audit, l.auditeur, l.validation, l.motifs, c.chemin,
+        *(l.valeur(col, rapport.colonnes) for col in rapport.colonnes_affichees), l.motifs, c.chemin,
     ]
 
 
@@ -166,7 +170,9 @@ def _lignes(ws, r: RapportAudit) -> None:
             _VERT if statut == p.LIGNE_VALIDEE.libelle
             else _AMBRE if statut == p.LIGNE_NON_VALIDE.libelle else _ROUGE
         )
-    _tableau(ws, [12, 10, 18, 16, 7, 18, 10, 13, 22, 16, 70, 60])
+    largeurs = ([10, 13, 22, 16] if not r.colonnes_maj
+                else [max(12, min(40, len(col) + 4)) for col in r.colonnes_affichees])
+    _tableau(ws, [12, 10, 18, 16, 7, 18, *largeurs, 70, 60])
 
 
 def _ids_non_valides(ws, r: RapportAudit) -> None:

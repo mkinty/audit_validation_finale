@@ -50,7 +50,7 @@ from ..services.export import (
     FORMATS, exporter, exporter_texte, nom_fichier_defaut, ouvrir_dans_navigateur, ouvrir_fichier,
 )
 from ..services.mise_a_jour import (
-    EcritureSharePointImpossible, groupes_depuis_rapport, mettre_a_jour, preparer_regles,
+    EcritureSharePointImpossible, colonnes_des_regles, groupes_depuis_rapport, mettre_a_jour, preparer_regles,
 )
 from ..services.lignes_excel import bilan_lignes, generer_csv_lignes, lire_communes
 from ..services.ppt import mettre_a_jour_ppts
@@ -483,13 +483,18 @@ class Application(tk.Tk):
     def _existe_pour(source: SourceAudit | None) -> Callable[[str], bool]:
         """Test d'existence d'un dossier de commune, **utilisable hors du fil de l'interface**.
 
-        Connexion navigateur : par l'arborescence SharePoint gardée en mémoire (un scan
-        rapide, puis aucune requête quel que soit le nombre de communes). Sans parcours
-        possible (mode URL) : la commune est retenue, son fichier sera cherché à son adresse.
+        Connexion navigateur : jusqu'à 40 communes, leur dossier est interrogé directement
+        (en parallèle) ; au-delà, l'arborescence SharePoint est parcourue une fois et gardée
+        en mémoire (aucune requête ensuite). Sans parcours possible (mode URL) : la commune
+        est retenue, son fichier sera cherché à son adresse.
         """
         if source is not None and source.mode == API:
             acces = sharepoint.AccesApi(source)
-            return lambda dossier: acces.existe(os.path.basename(dossier.rstrip("\\/")))
+
+            def existe(dossier: str) -> bool:
+                return acces.existe(os.path.basename(dossier.rstrip("\\/")))
+            existe.preparer = acces.preparer      # appelé par detection.verifier_communes
+            return existe
         if source is not None and not source.listable:
             return lambda dossier: True
         return os.path.isdir
@@ -798,7 +803,10 @@ class Application(tk.Tk):
         self._en_fond("", lambda: detection.verifier_communes(racine, communes, existe),
                       lambda verif: self._remplir_communes(verif.trouvees))
 
-    def _lancer_audit(self, communes: list[str] | None = None, apres: Callable | None = None) -> None:
+    def _lancer_audit(self, communes: list[str] | None = None, apres: Callable | None = None,
+                      colonnes_maj: list[str] | None = None) -> None:
+        """Audit des ``communes``. ``colonnes_maj`` (ré-audit après une mise à jour) : colonnes
+        écrites par ses règles, lues en plus et affichées dans le détail des lignes."""
         if self.occupe or not self._verifier_racine():
             return
         communes = communes if communes is not None else self._communes_choisies()
@@ -819,13 +827,17 @@ class Application(tk.Tk):
         self.journaliser(
             f"🔎 Ligne validée si : {' · '.join(p.libelles_criteres(self.params.colonnes).values())}"
             f" — identifiant des lignes : « {self.params.colonnes.id_imm} »", Couleurs.TEXTE_SECONDAIRE)
+        if colonnes_maj:
+            self.journaliser(f"📋 Colonnes des règles affichées : {', '.join(colonnes_maj)}",
+                             Couleurs.TEXTE_SECONDAIRE)
         self.journaliser(SEPARATEUR, Couleurs.SEPARATEUR)
         params = self.params
         threading.Thread(target=self._executer_audit, args=(communes, source, params, apres, ids,
-                                                             self.type_cibles), daemon=True).start()
+                                                             self.type_cibles, colonnes_maj or []),
+                         daemon=True).start()
 
     def _executer_audit(self, communes, source: SourceAudit, params: Parametres, apres, ids=None,
-                        type_ids: str = PAR_ID_ERREUR) -> None:
+                        type_ids: str = PAR_ID_ERREUR, colonnes_maj=()) -> None:
         try:
             if source.mode in (EXCEL, URL) and not excel_disponible():
                 raise ExcelIndisponible("Excel est nécessaire pour lire les fichiers sur le serveur "
@@ -838,7 +850,7 @@ class Application(tk.Tk):
                     on_resultat=lambda r: self.journaliser(*_ligne_audit(r)),
                     doit_arreter=self._arret.is_set,
                     paralleles=params.paralleles,
-                    source=source, acces=acces, ids=ids, type_ids=type_ids,
+                    source=source, acces=acces, ids=ids, type_ids=type_ids, colonnes_maj=colonnes_maj,
                 )
         except Exception as exc:  # noqa: BLE001 — filet de sécurité
             self.journaliser(f"❌ Audit interrompu : {exc}", Couleurs.ERREUR)
@@ -851,6 +863,7 @@ class Application(tk.Tk):
         if apres is not None and self.rapport is not None:
             self.rapport.remplacer(rapport.communes)
             self.rapport.duree += rapport.duree
+            self.rapport.colonnes_maj = list(rapport.colonnes_maj)   # colonnes de cette mise à jour
         else:
             self.rapport = rapport
         self.journaliser(SEPARATEUR, Couleurs.SEPARATEUR)
@@ -1106,6 +1119,7 @@ class Application(tk.Tk):
 
         self._debut_traitement()
         self._vider_journal_ui()
+        self._colonnes_maj = colonnes_des_regles(regles)
         self.journaliser(f"🛠️ Mise à jour de {p.nombre(nb_ids)} ID imm sur {len(groupes)} commune(s)"
                          + (" (simulation)" if simulation else ""), Couleurs.INFO)
         for regle in regles.actives:
@@ -1258,6 +1272,7 @@ class Application(tk.Tk):
 
         self._debut_traitement()
         self._vider_journal_ui()
+        self._colonnes_maj = colonnes_des_regles(regles)
         self.journaliser(f"🛠️ Mise à jour de {p.nombre(nb_ids)} {nom} saisi(s) sur {len(groupes)} commune(s)"
                          + (" (simulation)" if simulation else ""), Couleurs.INFO)
         for regle in regles.actives:
@@ -1443,7 +1458,8 @@ class Application(tk.Tk):
         a_reauditer = bilan.communes_traitees if bilan is not None else []
         if reauditer and not simulation and a_reauditer:
             self.journaliser("🔁 Ré-audit des communes mises à jour…", Couleurs.INFO)
-            self._lancer_audit(a_reauditer, apres=bilan_final)
+            self._lancer_audit(a_reauditer, apres=bilan_final,
+                               colonnes_maj=self.__dict__.get("_colonnes_maj") or None)
         else:
             bilan_final()
 
@@ -1537,34 +1553,61 @@ class Application(tk.Tk):
                 self._file.get_nowait()()
         except queue.Empty:
             pass
+        finally:
+            self._ecrire_tampon_journal()
         self.after(PERIODE_FILE, self._vider_file)
 
     def traiter_file(self) -> None:
         """Vide la file immédiatement (utilisé par les tests)."""
-        while True:
-            try:
-                self._file.get_nowait()()
-            except queue.Empty:
-                return
+        try:
+            while True:
+                try:
+                    self._file.get_nowait()()
+                except queue.Empty:
+                    return
+        finally:
+            self._ecrire_tampon_journal()
 
     def _ecrire_journal(self, message: str, couleur: str) -> None:
-        tag = f"c{couleur.replace('#', '')}"
+        # Regroupé : des centaines de lignes par seconde (1 000 PPT d'une commune) ne font qu'une
+        # écriture et un défilement par passage de la file, au lieu d'un par ligne.
+        self.__dict__.setdefault("_tampon_journal", []).append((message, couleur))
+
+    def _ecrire_tampon_journal(self) -> None:
+        tampon = self.__dict__.get("_tampon_journal")
+        if not tampon:
+            return
+        self._tampon_journal = []
         self.txt_log.config(state="normal")
-        self.txt_log.tag_config(tag, foreground=couleur)
-        self.txt_log.insert(tk.END, message + "\n", tag)
+        for message, couleur in tampon:
+            tag = f"c{couleur.replace('#', '')}"
+            self.txt_log.tag_config(tag, foreground=couleur)
+            self.txt_log.insert(tk.END, message + "\n", tag)
         self.txt_log.see(tk.END)
         self.txt_log.config(state="disabled")
 
     def _vider_journal_ui(self) -> None:
+        self._tampon_journal = []
         self.txt_log.config(state="normal")
         self.txt_log.delete("1.0", tk.END)
         self.txt_log.config(state="disabled")
 
     def _progresser(self, fait: int, total: int, libelle: str = "") -> None:
+        """Avancement, depuis n'importe quel fil. Seule la dernière valeur est affichée : 1 000
+        avancements d'affilée ne font qu'une mise à jour de la barre par passage de la file."""
+        deja_planifie = self.__dict__.get("_avancement") is not None
+        self._avancement = (fait, total, libelle)
+        if deja_planifie:
+            return
+
         def maj():
-            self.progress["maximum"] = max(total, 1)
-            self.progress["value"] = fait
-            self.lbl_prog.config(text=f"{fait}/{total} — {libelle}")
+            valeur, self._avancement = self._avancement, None
+            if valeur is None:
+                return
+            fait_, total_, libelle_ = valeur
+            self.progress["maximum"] = max(total_, 1)
+            self.progress["value"] = fait_
+            self.lbl_prog.config(text=f"{fait_}/{total_} — {libelle_}")
         self.planifier(maj)
 
 

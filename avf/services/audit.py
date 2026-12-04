@@ -55,6 +55,7 @@ def auditer_communes(
     acces: AccesFichiers | None = None,
     ids: Mapping[str, Sequence[str]] | None = None,
     type_ids: str = PAR_ID_ERREUR,
+    colonnes_maj: Sequence[str] = (),
 ) -> RapportAudit:
     """Audite chaque commune et retourne le rapport complet.
 
@@ -77,11 +78,15 @@ def auditer_communes(
     Seules leurs lignes sont contrôlées ; un ID absent du fichier est signalé
     (``AuditCommune.ids_introuvables``). Une commune de ``communes`` absente de
     ``ids`` est auditée entièrement.
+
+    ``colonnes_maj`` (ré-audit après une mise à jour) : colonnes écrites par ses règles,
+    lues en plus et affichées dans le détail des lignes (``RapportAudit.colonnes_maj``).
     """
     colonnes = colonnes or ColonnesAudit()
     codes = list(dict.fromkeys(normaliser_commune(c) for c in communes if str(c).strip()))
     rapport = RapportAudit(racine=source.affichage if source else racine, colonnes=colonnes,
-                           colonne_id=colonne_id, source=source)
+                           colonne_id=colonne_id, source=source,
+                           colonnes_maj=list(dict.fromkeys(c for c in colonnes_maj if str(c).strip())))
     depart = time.perf_counter()
     total = len(codes)
 
@@ -89,7 +94,8 @@ def auditer_communes(
 
     def auditer(code: str) -> AuditCommune:
         return auditer_commune(code, racine, colonne_id, colonnes, ligne_entete, on_etape=on_etape,
-                               acces=acces, ids=cibles.get(code), type_ids=type_ids)
+                               acces=acces, ids=cibles.get(code), type_ids=type_ids,
+                               colonnes_maj=rapport.colonnes_maj)
 
     _progresser(on_progression, 0, total, "Démarrage…")
     if paralleles > 1 and total > 1:
@@ -122,6 +128,7 @@ def auditer_commune(
     acces: AccesFichiers | None = None,
     ids: Sequence[str] | None = None,
     type_ids: str = PAR_ID_ERREUR,
+    colonnes_maj: Sequence[str] = (),
 ) -> AuditCommune:
     """Audite une seule commune (ne lève jamais).
 
@@ -165,7 +172,8 @@ def auditer_commune(
 
     etape(f"lecture de {os.path.basename(fichier)}…")
     try:
-        lecture = lire_audit(acces.lisible(fichier), colonne_id, colonnes, ligne_entete)
+        lecture = lire_audit(acces.lisible(fichier), colonne_id, colonnes, ligne_entete,
+                             supplementaires=colonnes_maj)
     except FileNotFoundError as exc:      # mode URL : rien à cette adresse sur SharePoint
         resultat.statut = StatutAudit.INTROUVABLE
         resultat.message = str(exc)

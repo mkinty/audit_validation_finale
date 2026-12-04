@@ -10,6 +10,10 @@ même résultat, plus lent.
 Comme pour la mise à jour, c'est toujours l'onglet nommé « Audit » qui est lu
 (casse et espaces ignorés), jamais l'onglet actif.
 
+D'autres colonnes peuvent être lues en plus (``supplementaires``) : celles qu'écrivent
+les règles de la mise à jour, affichées par le ré-audit qui la suit. Elles sont
+facultatives : une colonne absente donne un avertissement, jamais un échec.
+
 Les cinq colonnes sont **obligatoires** : les quatre colonnes contrôlées
 (Audit, Date audit, Auditeur, Validation finale) font chacune partie des
 critères de validité d'une ligne. Une colonne absente fait échouer la lecture
@@ -19,6 +23,7 @@ toutes les lignes non valides.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 import re
@@ -61,27 +66,32 @@ class LectureAudit:
 
 def lire_audit(
     chemin: str, colonne_id: str, colonnes: ColonnesAudit, ligne_entete: int = 1,
+    supplementaires: Sequence[str] = (),
 ) -> LectureAudit:
     """Lit les lignes portant un ID erreur ou un ID imm, et leurs colonnes d'audit.
+
+    ``supplementaires`` : autres colonnes à lire (nom d'en-tête ou lettre), rangées dans
+    ``LigneAudit.valeurs`` sous le libellé demandé ; absentes : avertissement.
 
     Raises:
         ColonneAbsente: colonne des ID erreur, des ID imm ou colonne contrôlée absente.
         sna.services.colonnes_excel.OngletIntrouvable: aucun onglet « Audit ».
     """
     try:
-        return _lire_rapide(chemin, colonne_id, colonnes, ligne_entete)
+        return _lire_rapide(chemin, colonne_id, colonnes, ligne_entete, supplementaires)
     except LectureImpossible:
-        lecture = _lire_openpyxl(chemin, colonne_id, colonnes, ligne_entete)
+        lecture = _lire_openpyxl(chemin, colonne_id, colonnes, ligne_entete, supplementaires)
         lecture.mode = "openpyxl"
         return lecture
 
 
 # ── Chemin rapide : XML en flux ───────────────────────────────────
-def _lire_rapide(chemin, colonne_id, colonnes, ligne_entete) -> LectureAudit:
+def _lire_rapide(chemin, colonne_id, colonnes, ligne_entete, supplementaires=()) -> LectureAudit:
     entetes = lire_entetes(chemin, ligne_entete)
     if not entetes:
         raise LectureImpossible("ligne d'en-tête vide")
     index_id, index_imm, index_info, avertissements = _resoudre(entetes, colonne_id, colonnes)
+    index_sup, absentes = _resoudre_supplementaires(entetes, supplementaires)
 
     derniere = ligne_entete
     identifiants: dict[str, dict[int, str]] = {"id_erreur": {}, "id_imm": {}}
@@ -93,13 +103,19 @@ def _lire_rapide(chemin, colonne_id, colonnes, ligne_entete) -> LectureAudit:
                 identifiants[cle][ligne] = texte
     lignes = set(identifiants["id_erreur"]) | set(identifiants["id_imm"])
 
-    valeurs = {}
-    for cle, (index, en_date) in index_info.items():
-        valeurs[cle] = _colonne(chemin, index, ligne_entete, lignes, en_date=en_date)
+    lues: dict[tuple[int, bool], dict[int, str]] = {}   # une colonne n'est lue qu'une fois
+
+    def colonne(index: int, en_date: bool) -> dict[int, str]:
+        if (index, en_date) not in lues:
+            lues[(index, en_date)] = _colonne(chemin, index, ligne_entete, lignes, en_date=en_date)
+        return lues[(index, en_date)]
+
+    valeurs = {cle: colonne(index, en_date) for cle, (index, en_date) in index_info.items()}
+    sup = {nom: colonne(index, en_date) for nom, (index, en_date) in index_sup.items()}
 
     return LectureAudit(
-        lignes=_assembler(identifiants, valeurs),
-        avertissements=avertissements,
+        lignes=_assembler(identifiants, valeurs, sup),
+        avertissements=avertissements + absentes,
         nb_lignes_lues=max(derniere - ligne_entete, 0),
     )
 
@@ -114,17 +130,20 @@ def _colonne(chemin, index, ligne_entete, ids, en_date=False) -> dict[int, str]:
 
 
 # ── Repli : openpyxl en lecture seule ─────────────────────────────
-def _lire_openpyxl(chemin, colonne_id, colonnes, ligne_entete) -> LectureAudit:
+def _lire_openpyxl(chemin, colonne_id, colonnes, ligne_entete, supplementaires=()) -> LectureAudit:
     classeur = load_workbook(chemin, read_only=True, data_only=True)
     try:
         feuille = choisir_feuille(classeur)
         entetes = entetes_depuis_feuille(feuille, ligne_entete)
         index_id, index_imm, index_info, avertissements = _resoudre(entetes, colonne_id, colonnes)
-        utiles = [index_id, index_imm, *(i for i, _ in index_info.values())]
+        index_sup, absentes = _resoudre_supplementaires(entetes, supplementaires)
+        utiles = [index_id, index_imm, *(i for i, _ in index_info.values()),
+                  *(i for i, _ in index_sup.values())]
         col_min, col_max = min(utiles), max(utiles)
 
         identifiants: dict[str, dict[int, str]] = {"id_erreur": {}, "id_imm": {}}
         valeurs: dict[str, dict[int, str]] = {k: {} for k in index_info}
+        sup: dict[str, dict[int, str]] = {k: {} for k in index_sup}
         ligne = ligne_entete
         for ligne, rangee in enumerate(
             feuille.iter_rows(
@@ -145,10 +164,12 @@ def _lire_openpyxl(chemin, colonne_id, colonnes, ligne_entete) -> LectureAudit:
                 identifiants["id_imm"][ligne] = id_imm
             for cle, (index, en_date) in index_info.items():
                 valeurs[cle][ligne] = formater_valeur(lire(index), en_date=en_date)
+            for nom, (index, en_date) in index_sup.items():
+                sup[nom][ligne] = formater_valeur(lire(index), en_date=en_date)
 
         return LectureAudit(
-            lignes=_assembler(identifiants, valeurs),
-            avertissements=avertissements,
+            lignes=_assembler(identifiants, valeurs, sup),
+            avertissements=avertissements + absentes,
             nb_lignes_lues=max(ligne - ligne_entete, 0),
         )
     finally:
@@ -197,9 +218,25 @@ def _resoudre(entetes: dict[int, str], colonne_id: str, colonnes: ColonnesAudit)
     return index_id, index_imm, index_info, []
 
 
-def _assembler(identifiants: dict[str, dict[int, str]], valeurs: dict[str, dict[int, str]]) -> list[LigneAudit]:
+def _resoudre_supplementaires(entetes: dict[int, str], supplementaires: Sequence[str]):
+    """``({libellé demandé: (index, en_date)}, [avertissements des colonnes absentes])``."""
+    table = table_depuis_entetes(entetes)
+    index_sup: dict[str, tuple[int, bool]] = {}
+    absentes = []
+    for nom in dict.fromkeys(n for n in supplementaires if str(n).strip()):
+        index = resoudre_colonne(nom, table)
+        if index is None or (index not in entetes and not _LETTRE.fullmatch(nom.strip())):
+            absentes.append(f"colonne « {nom} » (règle de mise à jour) introuvable : non affichée")
+            continue
+        index_sup[nom] = (index, entete_est_date(entetes.get(index, nom)))
+    return index_sup, absentes
+
+
+def _assembler(identifiants: dict[str, dict[int, str]], valeurs: dict[str, dict[int, str]],
+               sup: dict[str, dict[int, str]] | None = None) -> list[LigneAudit]:
     """Une ligne par ligne portant un ID erreur **ou** un ID imm."""
     lignes = sorted(set(identifiants["id_erreur"]) | set(identifiants["id_imm"]))
+    sup = sup or {}
     return [
         LigneAudit(
             ligne=ligne,
@@ -209,6 +246,7 @@ def _assembler(identifiants: dict[str, dict[int, str]], valeurs: dict[str, dict[
             audit=valeurs.get("audit", {}).get(ligne, ""),
             date_audit=valeurs.get("date_audit", {}).get(ligne, ""),
             auditeur=valeurs.get("auditeur", {}).get(ligne, ""),
+            valeurs={nom: col.get(ligne, "") for nom, col in sup.items()},
         )
         for ligne in lignes
     ]

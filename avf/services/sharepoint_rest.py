@@ -101,6 +101,8 @@ class ClientSharePoint:
         self.base = (base or f"https://{self.hote}").rstrip("/")   # remplaçable en test
         self._arborescences: dict[str, tuple[float, dict[str, list[dict]]]] = {}
         self._verrou_arbo = threading.Lock()
+        self._jetons: dict[str, tuple[str, float]] = {}     # site → (jeton, valable jusqu'à)
+        self._verrou_jeton = threading.Lock()
 
     # ── Requêtes ──────────────────────────────────────────────────
     def _requete(self, chemin: str, binaire: bool = False) -> bytes:
@@ -206,15 +208,17 @@ class ClientSharePoint:
         est lu avant et après le téléchargement, qui est refait s'il a changé
         entre les deux (enregistrement concurrent).
         """
-        for _ in range(3):
+        adresse = self._api(chemin_fichier, "GetFileByServerRelativePath", "/$value")
+        contenu, entetes = self._echange(adresse, binaire=True)
+        etag = next((v for k, v in entetes.items() if k.lower() == "etag"), "") or ""
+        # Cas courant : la réponse porte sa version — une seule requête (avant : trois).
+        for _ in range(3 if not etag else 0):
             avant = self.etat_fichier(chemin_fichier)["ETag"]
-            contenu, entetes = self._echange(
-                self._api(chemin_fichier, "GetFileByServerRelativePath", "/$value"), binaire=True)
-            etag = next((v for k, v in entetes.items() if k.lower() == "etag"), "") or ""
-            if not etag:
-                etag = self.etat_fichier(chemin_fichier)["ETag"]
-                if etag != avant:
-                    continue
+            contenu, _entetes = self._echange(adresse, binaire=True)
+            if self.etat_fichier(chemin_fichier)["ETag"] == avant:
+                etag = avant
+                break
+        if etag:
             with open(destination, "wb") as f:
                 f.write(contenu)
             return etag
@@ -238,10 +242,23 @@ class ClientSharePoint:
             return ""
         return str(donnees.get("Title") or donnees.get("Email") or "").strip()
 
-    def jeton(self, chemin_serveur: str) -> str:
-        """Jeton de formulaire (« request digest ») exigé par SharePoint pour écrire."""
-        corps, _ = self._echange(f"{site_de(chemin_serveur)}/_api/contextinfo", methode="POST", donnees=b"")
-        return json.loads(corps.decode("utf-8"))["FormDigestValue"]
+    def jeton(self, chemin_serveur: str, forcer: bool = False) -> str:
+        """Jeton de formulaire (« request digest ») exigé par SharePoint pour écrire.
+
+        Gardé en mémoire par site pendant sa durée de validité (30 min en général, moins
+        2 min de marge) : une requête de moins par fichier écrit.
+        """
+        site = site_de(chemin_serveur)
+        with self._verrou_jeton:
+            memo = self._jetons.get(site)
+            if memo and not forcer and time.monotonic() < memo[1]:
+                return memo[0]
+        corps, _ = self._echange(f"{site}/_api/contextinfo", methode="POST", donnees=b"")
+        donnees = json.loads(corps.decode("utf-8"))
+        duree = float(donnees.get("FormDigestTimeoutSeconds") or 1800)
+        with self._verrou_jeton:
+            self._jetons[site] = (donnees["FormDigestValue"], time.monotonic() + max(30.0, duree - 120))
+        return donnees["FormDigestValue"]
 
     def remplacer(self, chemin_fichier: str, contenu: bytes, etag: str) -> None:
         """Remplace le contenu du fichier, **seulement** s'il est encore à la version ``etag``.
@@ -250,13 +267,19 @@ class ClientSharePoint:
             VersionModifiee: quelqu'un l'a enregistré depuis.
             FichierVerrouille: fichier extrait / verrouillé.
         """
-        self._echange(
-            self._api(chemin_fichier, "GetFileByServerRelativePath", "/$value"),
-            methode="POST", donnees=contenu,
-            entetes={"X-HTTP-Method": "PUT", "If-Match": etag or "*",
-                     "X-RequestDigest": self.jeton(chemin_fichier),
-                     "Content-Type": "application/octet-stream"},
-        )
+        for essai in range(2):
+            try:
+                self._echange(
+                    self._api(chemin_fichier, "GetFileByServerRelativePath", "/$value"),
+                    methode="POST", donnees=contenu,
+                    entetes={"X-HTTP-Method": "PUT", "If-Match": etag or "*",
+                             "X-RequestDigest": self.jeton(chemin_fichier, forcer=essai > 0),
+                             "Content-Type": "application/octet-stream"},
+                )
+                return
+            except AuthentificationRequise:
+                if essai:                  # jeton neuf refusé aussi : vraie session expirée
+                    raise
 
     def arborescence(self, racine: str, forcer: bool = False, age_max_s: float = 600,
                      paralleles: int = 8) -> dict[str, list[dict]]:
@@ -282,6 +305,12 @@ class ClientSharePoint:
         with self._verrou_arbo:
             self._arborescences[racine] = (time.monotonic(), arbo)
         return arbo
+
+    def arborescence_en_memoire(self, racine: str, age_max_s: float = 600) -> dict[str, list[dict]] | None:
+        """Arborescence déjà connue et récente, sans requête (``None`` sinon)."""
+        with self._verrou_arbo:
+            memo = self._arborescences.get(racine)
+        return memo[1] if memo and time.monotonic() - memo[0] < age_max_s else None
 
     def url(self, chemin_serveur: str) -> str:
         return f"https://{self.hote}{quote(chemin_serveur, safe='/')}"

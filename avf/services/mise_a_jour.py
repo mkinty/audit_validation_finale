@@ -115,6 +115,17 @@ def preparer_regles(
     return copie
 
 
+def colonnes_des_regles(regles: ReglesConfig | None) -> list[str]:
+    """Colonnes écrites par les règles actives, dans leur ordre, sans doublon (casse et
+    espaces ignorés) : celles que le ré-audit affiche après la mise à jour."""
+    vues: dict[str, str] = {}
+    for regle in (regles.actives if regles is not None else []):
+        cible = regle.colonne_cible.strip()
+        if cible:
+            vues.setdefault(normaliser(cible), cible)
+    return list(vues.values())
+
+
 # ── Exécution ─────────────────────────────────────────────────────
 def mettre_a_jour(
     groupes: Mapping[str, Sequence[str]],

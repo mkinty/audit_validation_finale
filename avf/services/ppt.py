@@ -32,8 +32,11 @@ from html import unescape
 import io
 import os
 import re
+import struct
+import threading
 import time
 import zipfile
+import zlib
 
 from sna.services.fichiers import dossier_commune
 
@@ -339,12 +342,71 @@ def editer_ppt(contenu: bytes, regles: Sequence[RegleTexte] = (), valeurs: Mappi
                 edition.champs.setdefault(champ, INTROUVABLE)
         if not nouveaux:
             return edition
-        sortie = io.BytesIO()
-        with zipfile.ZipFile(sortie, "w", zipfile.ZIP_DEFLATED) as zo:
-            for item in z.infolist():
-                zo.writestr(item, nouveaux.get(item.filename) or z.read(item.filename))
-    edition.contenu = sortie.getvalue()
+        try:
+            edition.contenu = _zip_modifie(contenu, z.infolist(), nouveaux)
+        except _CopieBruteImpossible:
+            sortie = io.BytesIO()
+            with zipfile.ZipFile(sortie, "w", zipfile.ZIP_DEFLATED) as zo:
+                for item in z.infolist():
+                    zo.writestr(item, nouveaux.get(item.filename) or z.read(item.filename))
+            edition.contenu = sortie.getvalue()
     return edition
+
+
+class _CopieBruteImpossible(Exception):
+    """Archive hors du cas simple (ZIP64, chiffrée…) : réécriture classique par zipfile."""
+
+
+_LOCAL = struct.Struct("<IHHHHHIIIHH")
+_CENTRAL = struct.Struct("<IHHHHHHIIIHHHHHII")
+_FIN = struct.Struct("<IHHHHIIH")
+
+
+def _zip_modifie(contenu: bytes, infos: list[zipfile.ZipInfo], nouveaux: Mapping[str, bytes]) -> bytes:
+    """Nouvelle archive où seuls les membres ``nouveaux`` sont recompressés.
+
+    Les autres (images, vidéos, thèmes… soit l'essentiel d'un PPT de 2 Mo) sont recopiés
+    **octet pour octet, sans être décompressés** : c'était 80 % du temps de la mise à jour
+    d'un PPT. Ordre des membres, dates, attributs et compression d'origine conservés.
+    """
+    if (len(infos) >= 0xFFFF or len(contenu) >= 0xFFFFFFFF
+            or any(i.flag_bits & 0x1 or i.file_size >= 0xFFFFFFFF or i.compress_size >= 0xFFFFFFFF
+                   for i in infos)):
+        raise _CopieBruteImpossible
+    vue = memoryview(contenu)
+    morceaux: list = []
+    centrale = bytearray()
+    taille_sortie = 0
+    for info in infos:
+        debut = info.header_offset
+        entete = _LOCAL.unpack_from(contenu, debut)
+        if entete[0] != 0x04034B50:
+            raise _CopieBruteImpossible
+        long_nom, long_extra = entete[9], entete[10]
+        nom = bytes(vue[debut + 30:debut + 30 + long_nom])
+        heure, jour = entete[4], entete[5]
+        drapeaux = info.flag_bits & ~0x8               # tailles connues : pas de descripteur de données
+        if info.filename in nouveaux:
+            brut = nouveaux[info.filename]
+            compresseur = zlib.compressobj(6, zlib.DEFLATED, -15)
+            donnees = compresseur.compress(brut) + compresseur.flush()
+            methode, crc, taille = zipfile.ZIP_DEFLATED, zlib.crc32(brut), len(brut)
+        else:
+            position = debut + 30 + long_nom + long_extra
+            donnees = vue[position:position + info.compress_size]
+            methode, crc, taille = info.compress_type, info.CRC, info.file_size
+        decalage = taille_sortie
+        morceaux += (_LOCAL.pack(0x04034B50, info.extract_version, drapeaux, methode, heure, jour,
+                                 crc, len(donnees), taille, len(nom), 0), nom, donnees)
+        taille_sortie += 30 + len(nom) + len(donnees)
+        centrale += _CENTRAL.pack(0x02014B50, info.create_version | (info.create_system << 8),
+                                  info.extract_version, drapeaux, methode, heure, jour, crc, len(donnees),
+                                  taille, len(nom), 0, 0, 0, info.internal_attr, info.external_attr, decalage)
+        centrale += nom
+    if taille_sortie + len(centrale) >= 0xFFFFFFFF:
+        raise _CopieBruteImpossible
+    fin = _FIN.pack(0x06054B50, 0, 0, len(infos), len(infos), len(centrale), taille_sortie, 0)
+    return b"".join([*morceaux, centrale, fin])
 
 
 def valeurs_champs(regles: ReglesPpt, valeurs: Mapping[str, str], manquantes: set[str] | None = None):
@@ -555,19 +617,34 @@ def _acces_ppts(source: SourceAudit):
 # ── Traitement ────────────────────────────────────────────────────
 def _valeurs(lignes: LignesCommune, commune: str, id_erreur: str, ids_imm: list[str], jour: str) -> dict[str, str]:
     valeurs: dict[str, str] = {}
-    premiere = next((l for l in lignes.lignes if cle_id(l.id_erreur) == cle_id(id_erreur)), None)
-    if premiere is not None:
-        valeurs.update({cle_variable(k): v for k, v in premiere.valeurs.items()})
+    premieres = lignes.lignes_de_l_id_erreur(id_erreur)
+    if premieres:
+        valeurs.update({cle_variable(k): v for k, v in premieres[0].valeurs.items()})
     valeurs.update({"date": jour, "commune": commune, "id_erreur": id_erreur,
                     "id_imm": ", ".join(dict.fromkeys(i for i in ids_imm if i))})
     return valeurs
 
 
+# PPT d'une même commune traités en parallèle : lecture, édition et écriture d'un PPT de
+# 2 Mo sont surtout des entrées / sorties (fichier, OneDrive, réseau), qui libèrent le GIL.
+# Moins de fils par l'API, pour ménager SharePoint (limitation 429).
+PARALLELES_PPT_LOCAL = 8
+PARALLELES_PPT_API = 4
+ARRET = "PPT non traité — arrêt demandé"
+
+
 def traiter_commune(
     commune: str, ids: Sequence[str], lignes: LignesCommune, regles: ReglesPpt, acces,
     simuler: bool = False, jour: str = "", on_etape: Callable[[str, str], None] | None = None,
+    paralleles: int = 1, on_ppt: Callable[[int], None] | None = None,
+    doit_arreter: Callable[[], bool] | None = None,
 ) -> ResultatPpt:
-    """Met à jour les PPT des ``ids`` (ID imm ou ID erreur, cf. ``lignes.par_imm``) d'une commune."""
+    """Met à jour les PPT des ``ids`` (ID imm ou ID erreur, cf. ``lignes.par_imm``) d'une commune.
+
+    ``paralleles`` PPT sont traités à la fois ; ``on_ppt(n)`` est appelé après chaque PPT
+    avec le nombre d'ID saisis qu'il couvrait (avancement) ; ``doit_arreter`` est consulté
+    avant chaque PPT : les PPT non commencés sont alors signalés « arrêt demandé ».
+    """
     depart = time.perf_counter()
     res = ResultatPpt(commune)
     if lignes.erreur:
@@ -581,9 +658,10 @@ def traiter_commune(
     par_id_erreur: dict[str, list[str]] = {}
     ids_imm: dict[str, list[str]] = {}
     for identifiant in ids:
+        siennes = lignes.lignes_de(identifiant)
         if lignes.par_imm:
-            erreurs = list(dict.fromkeys(cle_id(l.id_erreur) for l in lignes.lignes_de(identifiant) if l.id_erreur))
-            if not lignes.lignes_de(identifiant):
+            erreurs = list(dict.fromkeys(cle_id(l.id_erreur) for l in siennes if l.id_erreur))
+            if not siennes:
                 res.echecs[identifiant] = "PPT non traité — ID imm absent du fichier audit"
                 continue
             if not erreurs:
@@ -593,8 +671,7 @@ def traiter_commune(
             erreurs = [cle_id(identifiant)]
         for e in erreurs:
             par_id_erreur.setdefault(e, []).append(identifiant)
-            ids_imm.setdefault(e, []).extend(
-                [identifiant] if lignes.par_imm else [l.id_imm for l in lignes.lignes_de(identifiant)])
+            ids_imm.setdefault(e, []).extend([identifiant] if lignes.par_imm else [l.id_imm for l in siennes])
     if not par_id_erreur:
         return res
     try:
@@ -609,18 +686,26 @@ def traiter_commune(
         if e:
             index.setdefault(e, []).append(chemin)
     actives = regles.actives
+    a_traiter: list[tuple[str, list[str], str]] = []
     for id_erreur, saisis in par_id_erreur.items():
         candidats = index.get(id_erreur, [])
         if not candidats:
             raison = f"aucun PPT « *_{id_erreur}.pptx » dans le dossier de la commune"
             res.echecs.update({i: raison for i in saisis})
-            continue
-        if len(candidats) > 1:
+        elif len(candidats) > 1:
             noms = ", ".join(os.path.basename(c) for c in candidats[:4])
             raison = f"plusieurs PPT portent l'ID erreur {id_erreur} ({noms}) : aucun modifié — gardez-en un seul"
             res.echecs.update({i: raison for i in saisis})
-            continue
-        chemin = candidats[0]
+        else:
+            a_traiter.append((id_erreur, saisis, candidats[0]))
+    if on_ppt is not None:
+        on_ppt(len(ids) - sum(len(s) for _, s, _ in a_traiter))     # ID déjà réglés (échecs)
+
+    def un_ppt(tache: tuple[str, list[str], str]):
+        """``(PptTraite | None, échecs, variables inconnues)`` — sans toucher à ``res`` (fils)."""
+        id_erreur, saisis, chemin = tache
+        if doit_arreter is not None and doit_arreter():
+            return None, {i: ARRET for i in saisis}, set()
         valeurs = _valeurs(lignes, commune, id_erreur, ids_imm.get(id_erreur, []), jour)
         manquantes: set[str] = set()
         analyse, lien = valeurs_champs(regles, valeurs, manquantes)
@@ -631,24 +716,38 @@ def traiter_commune(
             edition = acces.modifier(
                 chemin, lambda contenu: editer_ppt(contenu, actives, valeurs, analyse=analyse, lien=lien), simuler)
         except PptOuvert as exc:
-            res.echecs.update({i: str(exc) for i in saisis})
-            continue
+            return None, {i: str(exc) for i in saisis}, set()
         except zipfile.BadZipFile:
-            res.echecs.update({i: f"{os.path.basename(chemin)} n'est pas un PPT lisible (fichier abîmé ?)"
-                               for i in saisis})
-            continue
+            return None, {i: f"{os.path.basename(chemin)} n'est pas un PPT lisible (fichier abîmé ?)"
+                          for i in saisis}, set()
         except Exception as exc:  # noqa: BLE001
-            res.echecs.update({i: f"PPT non modifié : {exc}" for i in saisis})
-            continue
-        res.manquantes |= edition.manquantes | manquantes
+            return None, {i: f"PPT non modifié : {exc}" for i in saisis}, set()
         remarques += [f"zone « {nom} » introuvable dans le PPT — non modifiée" if nom == ANALYSE
                       else f"ligne « {nom} : » introuvable dans le PPT — non modifiée"
                       for nom, statut in edition.champs.items() if statut == INTROUVABLE]
-        traite = PptTraite(id_erreur, acces.afficher(chemin), edition.nb_remplacements, list(saisis), remarques)
-        (res.modifies if edition.nb_remplacements else res.inchanges).append(traite)
         if on_etape is not None and edition.nb_remplacements:
             on_etape(commune, f"🖼 {os.path.basename(chemin)} — {edition.nb_remplacements} remplacement(s)"
                               + (" (simulation)" if simuler else ""))
+        traite = PptTraite(id_erreur, acces.afficher(chemin), edition.nb_remplacements, list(saisis), remarques)
+        return traite, {}, edition.manquantes | manquantes
+
+    def suivi(tache):
+        resultat = un_ppt(tache)
+        if on_ppt is not None:
+            on_ppt(len(tache[1]))
+        return resultat
+
+    fils = max(1, min(paralleles, len(a_traiter)))
+    if fils == 1:
+        issues = [suivi(t) for t in a_traiter]
+    else:
+        with ThreadPoolExecutor(max_workers=fils, thread_name_prefix=f"ppt_{commune}") as pool:
+            issues = list(pool.map(suivi, a_traiter))           # ordre des ID conservé
+    for traite, echecs, manquantes in issues:                   # assemblage sur un seul fil
+        res.echecs.update(echecs)
+        res.manquantes |= manquantes
+        if traite is not None:
+            (res.modifies if traite.nb_remplacements else res.inchanges).append(traite)
     res.duree = time.perf_counter() - depart
     return res
 
@@ -668,28 +767,43 @@ def mettre_a_jour_ppts(
     doit_arreter: Callable[[], bool] | None = None,
     aujourd_hui: date | None = None,
     acces_ppts=None,
+    paralleles_ppt: int | None = None,
 ) -> BilanPpt:
     """Met à jour les PPT des ID de ``groupes`` (``{commune: [ID imm ou ID erreur]}``).
 
     Le fichier audit de chaque commune est relu (après la mise à jour de l'Excel) : ID
     erreur des ID imm, valeurs des colonnes pour les variables des règles.
+
+    ``paralleles`` communes à la fois, et dans chacune ``paralleles_ppt`` PPT à la fois
+    (par défaut 8 en local, 4 par l'API) : une seule commune de 1 000 PPT n'est plus
+    traitée PPT après PPT. L'avancement (``on_progression``) se compte en ID saisis.
     """
     depart = time.perf_counter()
     jour = (aujourd_hui or date.today()).strftime("%d/%m/%Y")
     acces = acces_ppts if acces_ppts is not None else _acces_ppts(source)
+    if paralleles_ppt is None:
+        paralleles_ppt = PARALLELES_PPT_API if isinstance(acces, _PptsApi) else PARALLELES_PPT_LOCAL
+    total = sum(len(v) for v in groupes.values())
+    fait = [0]
+    verrou = threading.Lock()
+
+    def avancer(commune: str, n: int) -> None:
+        with verrou:
+            fait[0] += n
+            courant = fait[0]
+        if on_progression is not None and n:
+            on_progression(min(courant, total), total, commune)
+
     lectures = {l.commune: l for l in lire_communes(
         groupes, source, colonnes, type_ids, ligne_entete, paralleles=paralleles, doit_arreter=doit_arreter)}
     communes = list(groupes)
-    fait = [0]
 
     def une(commune: str) -> ResultatPpt | None:
         if doit_arreter and doit_arreter():
             return None
         res = traiter_commune(commune, groupes[commune], lectures[commune], regles, acces,
-                              simuler=simuler, jour=jour, on_etape=on_etape)
-        fait[0] += 1
-        if on_progression is not None:
-            on_progression(fait[0], len(communes), commune)
+                              simuler=simuler, jour=jour, on_etape=on_etape, paralleles=paralleles_ppt,
+                              on_ppt=lambda n: avancer(commune, n), doit_arreter=doit_arreter)
         if on_resultat is not None:
             on_resultat(res)
         return res

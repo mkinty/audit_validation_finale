@@ -402,6 +402,99 @@ def test_champs_introuvables():
     assert edition.champs == {"Analyse": "introuvable", "Lien Street View": "introuvable"}
 
 
+def test_seules_les_diapos_modifiees_sont_recompressees():
+    """Images, thèmes… recopiés octet pour octet (sans décompression) : ce qui rend la mise à
+    jour de 1 000 PPT de 2 Mo rapide. Ordre, dates et compression d'origine gardés."""
+    tampon = io.BytesIO()
+    with zipfile.ZipFile(tampon, "w") as z:
+        z.writestr(zipfile.ZipInfo("[Content_Types].xml", (2024, 5, 6, 7, 8, 10)), "<Types/>",
+                   compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr(zipfile.ZipInfo("ppt/media/image1.png", (2023, 1, 2, 3, 4, 6)), os.urandom(5000),
+                   compress_type=zipfile.ZIP_STORED)
+        z.writestr("ppt/slides/slide2.xml", DIAPO_BP, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("ppt/slides/_rels/slide2.xml.rels", RELS_LIEN, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("ppt/theme/theme1.xml", "x" * 20000, compress_type=zipfile.ZIP_DEFLATED)
+    avant = tampon.getvalue()
+    edition = editer_ppt(avant, analyse="RAS", lien="https://neuf")
+    with zipfile.ZipFile(io.BytesIO(avant)) as za, zipfile.ZipFile(io.BytesIO(edition.contenu)) as zb:
+        assert zb.testzip() is None
+        assert [i.filename for i in za.infolist()] == [i.filename for i in zb.infolist()]
+        for a, b in zip(za.infolist(), zb.infolist()):
+            assert (a.date_time, a.compress_type) == (b.date_time, b.compress_type)
+            if a.filename.startswith("ppt/slides/"):
+                assert za.read(a.filename) != zb.read(b.filename)
+            else:
+                assert za.read(a.filename) == zb.read(b.filename) and a.compress_size == b.compress_size
+    assert formes(edition.contenu)["Rectangle 8"] == ["RAS"]
+    # Archive hors du cas simple (ZIP64, chiffrée…) : réécriture classique, même contenu
+    def impossible(*a, **k):
+        raise module_ppt._CopieBruteImpossible
+    original = module_ppt._zip_modifie
+    module_ppt._zip_modifie = impossible
+    try:
+        repli = editer_ppt(avant, analyse="RAS", lien="https://neuf")
+    finally:
+        module_ppt._zip_modifie = original
+    with zipfile.ZipFile(io.BytesIO(repli.contenu)) as zr, zipfile.ZipFile(io.BytesIO(edition.contenu)) as zb:
+        assert {n: zr.read(n) for n in zr.namelist()} == {n: zb.read(n) for n in zb.namelist()}
+
+
+def test_ppt_d_une_commune_traites_en_parallele_avec_avancement_et_arret(tmp_path):
+    """1 seule commune, beaucoup de PPT : traités à plusieurs à la fois, avancement par ID,
+    arrêt pris en compte entre deux PPT."""
+    import threading
+    r = str(tmp_path / "audit_SNA")
+    n = 24
+    ecrire_audit(os.path.join(r, "Dep13", "13001", "audit_13001.xlsx"),
+                 [[f"13001_{i}", f"{i} rue A", "OK", None, None, None, imm("13001", i + 1), f"Remarque {i}"]
+                  for i in range(1, n + 1)],
+                 entetes=["ID erreur", "Adresse", "Audit", "Date audit", "Auditeur", "Validation finale", "ID imm",
+                          "Remarque"])
+    dossier = os.path.join(r, "Dep13", "13001", "Analyse")
+    for i in range(1, n + 1):
+        faire_ppt_champs(os.path.join(dossier, f"cas_analyse_13001_{i}.pptx"))
+    ids = [imm("13001", i + 1) for i in range(1, n + 1)]
+    regles = ReglesPpt(analyse=ChampPpt(True, "{Remarque}"))
+    fils, avancement = set(), []
+    original = module_ppt._PptsLocaux.modifier
+
+    def espion(self, *a, **k):
+        fils.add(threading.current_thread().name)
+        return original(self, *a, **k)
+    module_ppt._PptsLocaux.modifier = espion
+    try:
+        bilan = mettre_a_jour_ppts({"13001": ids}, regles, SourceAudit(LOCAL, r), ColonnesAudit(), PAR_ID_IMM,
+                                   paralleles=1, on_progression=lambda f, t, c: avancement.append((f, t)))
+    finally:
+        module_ppt._PptsLocaux.modifier = original
+    assert bilan.nb_modifies == n and len(fils) > 1                     # plusieurs PPT à la fois
+    assert [p.id_erreur for p in bilan.resultats[0].modifies] == [f"13001_{i}" for i in range(1, n + 1)]
+    assert avancement[-1] == (n, n) and len(avancement) == n            # avancement compté en ID
+    with open(os.path.join(dossier, "cas_analyse_13001_7.pptx"), "rb") as f:
+        assert formes(f.read())["Rectangle 8"] == ["Remarque 7"]
+    # Arrêt demandé : les PPT non commencés sont signalés, pas modifiés
+    compte = [0]
+
+    def arreter():
+        compte[0] += 1
+        return compte[0] > 3
+    regles = ReglesPpt(analyse=ChampPpt(True, "Autre {Remarque}"))
+    bilan = mettre_a_jour_ppts({"13001": ids}, regles, SourceAudit(LOCAL, r), ColonnesAudit(), PAR_ID_IMM,
+                               paralleles=1, paralleles_ppt=1, doit_arreter=arreter)
+    assert 0 < bilan.nb_modifies < n
+    assert sum(1 for m in bilan.echecs.values() if m == module_ppt.ARRET) == n - bilan.nb_modifies
+
+
+def test_index_des_lignes_d_une_commune():
+    from avf.services.lignes_excel import LigneComplete, LignesCommune
+    lc = LignesCommune("13001", demandes=["ID-A", "ID-Z"], par_imm=True)
+    lc.lignes = [LigneComplete(2, {}, "13001_1", "id-a"), LigneComplete(3, {}, "13001_1", "ID-B")]
+    assert [l.ligne for l in lc.lignes_de("ID-A ")] == [2] and lc.introuvables == ["ID-Z"]
+    assert [l.ligne for l in lc.lignes_de_l_id_erreur("13001_1")] == [2, 3]
+    lc.lignes = lc.lignes + [LigneComplete(4, {}, "13001_2", "ID-Z")]     # lignes remplacées : index refait
+    assert lc.introuvables == [] and [l.ligne for l in lc.lignes_de("ID-Z")] == [4]
+
+
 def test_valeurs_des_champs_par_id():
     from avf.services.ppt import valeurs_champs
     regles = ReglesPpt(analyse=ChampPpt(True, "{Remarque} ({date})"), lien=ChampPpt(True, "{Lien Street View}"))

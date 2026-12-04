@@ -199,9 +199,13 @@ arrière-plan, avec le journal à jour :
 - la vérification des communes ou des ID saisis ;
 - le rechargement de la sélection après la connexion ou au lancement.
 
-En connexion navigateur, l'arborescence `Dep*/<commune>` est obtenue par un **scan
-unique** (une requête par `Dep<XX>`, en parallèle) et gardée en mémoire 10 minutes.
-Vérifier ensuite des centaines de codes collés ne coûte aucune requête.
+En connexion navigateur, comme dans dispatch_data_by_id :
+- **jusqu'à 40 communes** à vérifier, leur dossier `Dep<XX>/<commune>` est interrogé
+  directement (en parallèle), sans parcourir toute la racine ;
+- **au-delà**, l'arborescence `Dep*/<commune>` est obtenue par un **scan unique** (une
+  requête par `Dep<XX>`, en parallèle) et gardée en mémoire 10 minutes. Vérifier ensuite
+  des centaines de codes collés ne coûte aucune requête.
+
 « 🔍 Détecter » refait toujours le scan.
 
 Mesuré sur un vrai SharePoint de 4 022 communes et 48 départements :
@@ -452,6 +456,21 @@ Mêmes informations dans la popup et dans le HTML :
 - détail d'une commune : une ligne par ligne du fichier, avec ID erreur, n° de ligne,
   statut, Audit, Date audit, Auditeur, **Validation finale** et **motifs**.
 
+**Colonnes du détail après une mise à jour** : le ré-audit qui suit une mise à jour
+(de toutes les communes, d'une commune ou des ID saisis) lit en plus les colonnes
+écrites par ses règles actives. Le détail des lignes (popup, exports HTML, Excel et
+CSV) affiche alors **ces colonnes**, dans l'ordre des règles et avec les valeurs
+relues pour chaque ID imm, à la place de Audit / Date audit / Auditeur / Validation
+finale. Exemple : des règles qui écrivent « Analyse nombre de Logement » et « Remarque »
+donnent les colonnes « Analyse nombre de Logement » et « Remarque ».
+- La colonne d'une règle absente du fichier est signalée (⚠), sans faire échouer la
+  lecture.
+- « — » marque une valeur non lue, par exemple pour une commune qui n'a pas été
+  ré-auditée.
+- Un nouvel audit revient aux quatre colonnes contrôlées.
+- Statut et motifs restent ceux des quatre critères.
+- Il faut cocher « 🔁 Ré-auditer après mise à jour » (sans ré-audit, rien n'est relu).
+
 **Afficher aussi les validées** : comme dans audit_ppts, le détail d'une commune ne
 montre par défaut que ses lignes non valides. Cette case à cocher y ajoute les lignes
 validées (✅, en vert). Elle est au-dessus du détail dans la popup, et dans la barre
@@ -591,6 +610,29 @@ que les suivantes se préparent. Le nombre de communes simultanées vaut 4 par
 défaut ; il se règle par la clé `paralleles` de `config_audit_vf.json` (de 1 à
 16). Le rapport et les résultats gardent l'ordre des communes.
 
+**Rapidité des PPT.** Mesuré sur une copie de la commune 94078 : 1 064 ID imm, 1 027 PPT
+de 2 Mo (2,1 Go).
+
+| Étape | Durée | Avant |
+|---|---|---|
+| Mise à jour des 1 027 PPT | 4 à 12 s (selon le disque) | 42,5 s |
+| PPT déjà à jour (rien à écrire) | 4 s | — |
+| Journal et barre d'avancement pendant ce temps | 0,01 s d'affichage | 0,57 s, par à-coups |
+
+- **Seules les diapositives modifiées sont recompressées** : images, thèmes, vidéos sont
+  recopiés octet pour octet, sans être décompressés. C'était 80 % du temps.
+- **Plusieurs PPT d'une même commune à la fois** : 8 en local, 4 par l'API SharePoint.
+  Une commune de 1 000 PPT n'est plus traitée PPT après PPT.
+- **Lignes de l'Excel indexées une fois par ID** : 1 000 ID ne font plus 1 000 parcours
+  de toutes les lignes.
+- **Avancement compté en ID**, et `■ Arrêter` pris en compte **entre deux PPT** : les PPT
+  non commencés sont signalés « arrêt demandé ».
+- **Par l'API SharePoint** : le jeton d'écriture est gardé pendant sa validité, et la
+  version d'un fichier est lue dans la réponse du téléchargement. Il faut donc 3 requêtes
+  par PPT au lieu de 5.
+- **Journal** : les lignes arrivées ensemble sont écrites en une fois, et seul le dernier
+  avancement est affiché.
+
 **Arrêt.** `■ Arrêter` interrompt aussi la mise à jour entre deux communes. Une
 commune commencée va à son terme, les suivantes ne sont pas touchées et ne
 rejoignent pas « ID en attente ».
@@ -677,7 +719,7 @@ audit_validation_finale/
 .venv\Scripts\python -m pytest
 ```
 
-614 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
+622 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
 critères de validité (dates en texte, casse, valeurs acceptées), audit par ligne et par
 ID, rapport HTML (structure, échappement, données de copie par catégorie), exports
 Excel et CSV, import de listes (txt, csv, xlsx), réactivité de l'interface avec de longues listes (liste réelle de 320 codes INSEE), identification par ID imm (ID erreur partagé par plusieurs logements, doublons, lignes sans ID imm, migration de configuration), audit limité à des ID erreur ou ID imm saisis, connexion SharePoint par le navigateur, audit et mise à jour par l'API (faux serveur SharePoint local : versions, verrous, modification concurrente), source SharePoint (formats de lien, WebDAV, bibliothèque synchronisée,

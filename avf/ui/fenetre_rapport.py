@@ -4,7 +4,8 @@
       barre globale et motifs de non-validité ;
     - tableau des communes, triable, filtrable par texte et par état ;
     - pour la commune sélectionnée : ses lignes auditées (ID imm, ID erreur, ligne,
-      statut, Audit, Date audit, Auditeur, Validation finale, motifs) ;
+      statut, Audit, Date audit, Auditeur, Validation finale, motifs) ; après une mise
+      à jour (ré-audit), les colonnes de valeurs sont celles qu'écrivent ses règles ;
     - comme dans audit_ppts, le détail ne montre que les lignes non valides ;
       la case « Afficher aussi les validées » y ajoute les autres ;
     - copie en un clic des ID non valides (commune sélectionnée, ou communes
@@ -25,7 +26,7 @@ from tkinter import ttk
 from sna.services.identifiants import normaliser_id
 from sna.ui.theme import Couleurs, Polices
 
-from ..models.audit import NON_VALIDES, TOUTES, AuditCommune, RapportAudit
+from ..models.audit import NON_VALIDES, TOUTES, AuditCommune, RapportAudit, cle_colonne
 from ..views import presentation as p
 from .composants import AMBRE_STATUT, VERT_STATUT, BarreSegmentee, bouton, case, champ
 
@@ -50,6 +51,12 @@ _DETAIL = [
     ("vf", "Validation finale", 128, "w"),
     ("motifs", "Motifs", 300, "w"),
 ]
+# Colonnes de valeurs du détail : les quatre contrôlées par défaut (identifiants fixes),
+# celles des règles de la mise à jour après un ré-audit (cf. ``RapportAudit.colonnes_affichees``).
+_DEBUT_DETAIL = _DETAIL[:4]
+_MOTIFS_DETAIL = _DETAIL[-1]
+_CONTROLEES = {"audit": ("audit", 52), "date_audit": ("date", 86), "auditeur": ("auditeur", 92),
+               "validation": ("vf", 128)}
 _FILTRES = {
     "Toutes": None,
     "⚠️ À corriger": "a-corriger",
@@ -207,9 +214,9 @@ class FenetreRapport(tk.Toplevel):
         cadre_detail.pack(fill="both", expand=True, padx=12, pady=8)
         self.detail = ttk.Treeview(cadre_detail, columns=[c[0] for c in _DETAIL],
                                    show="headings", style="avf.Treeview", selectmode="extended")
-        for cle, libelle, largeur, ancre in _DETAIL:
-            self.detail.heading(cle, text=libelle)
-            self.detail.column(cle, width=largeur, minwidth=40, anchor=ancre, stretch=cle == "motifs")
+        self._colonnes_detail: list[tuple[str, str, int, str]] = []
+        self._colonnes_valeurs: list[str] = []
+        self._configurer_detail()
         self.detail.tag_configure("validee", foreground=Couleurs.SUCCES)
         self.detail.tag_configure("non-valide", foreground=AMBRE_STATUT)
         defil_x = ttk.Scrollbar(cadre_detail, orient="horizontal", command=self.detail.xview)
@@ -335,8 +342,39 @@ class FenetreRapport(tk.Toplevel):
         selection = self.arbre.selection() if hasattr(self, "arbre") else ()
         return self.rapport.commune(selection[0]) if selection else None
 
+    def _specification_detail(self) -> tuple[list[tuple[str, str, int, str]], list[str]]:
+        """Colonnes du détail ``(id, libellé, largeur, ancre)`` et colonnes de valeurs lues."""
+        rapport = getattr(self, "rapport", None)
+        colonnes = rapport.colonnes if rapport is not None else None
+        affichees = rapport.colonnes_affichees if rapport is not None else [l for _, l, *_ in _DETAIL[4:-1]]
+        controlees = {cle_colonne(libelle): cle for cle, libelle in colonnes.controlees().items()} if colonnes else {}
+        valeurs, pris = [], set()
+        for rang, colonne in enumerate(affichees):
+            cle = controlees.get(cle_colonne(colonne))
+            if cle is not None and _CONTROLEES[cle][0] not in pris:
+                ident, largeur = _CONTROLEES[cle]
+            else:
+                ident, largeur = f"c{rang}", max(80, min(220, 7 * len(colonne) + 24))
+            pris.add(ident)
+            valeurs.append((ident, colonne, largeur, "w"))
+        return [*_DEBUT_DETAIL, *valeurs, _MOTIFS_DETAIL], affichees
+
+    def _configurer_detail(self) -> None:
+        """(Re)crée les colonnes du détail si elles ont changé (après une mise à jour, ou retour
+        aux quatre colonnes contrôlées après un nouvel audit)."""
+        spec, valeurs = self._specification_detail()
+        if spec == self._colonnes_detail:
+            return
+        self.detail.delete(*self.detail.get_children())
+        self.detail.configure(columns=[c[0] for c in spec], displaycolumns="#all")
+        for cle, libelle, largeur, ancre in spec:
+            self.detail.heading(cle, text=libelle)
+            self.detail.column(cle, width=largeur, minwidth=40, anchor=ancre, stretch=cle == "motifs")
+        self._colonnes_detail, self._colonnes_valeurs = spec, valeurs
+
     def _afficher_detail(self) -> None:
         self.detail.delete(*self.detail.get_children())
+        self._configurer_detail()
         c = self._commune_selectionnee()
         if c is None:
             self.lbl_commune.config(text="Sélectionnez une commune")
@@ -352,6 +390,9 @@ class FenetreRapport(tk.Toplevel):
         if not c.lisible:
             lignes.append(f"❌ {c.message}")
         lignes.extend(f"⚠ {a}" for a in c.avertissements)
+        if self.rapport.apres_mise_a_jour:
+            lignes.append("🛠 Colonnes des règles de la dernière mise à jour : "
+                          + ", ".join(self._colonnes_valeurs) + " — « — » : colonne non lue")
         if c.lisible:
             lignes.append(
                 f"{p.nombre(c.nb_lignes)} ligne(s) · {p.nombre(c.nb_lignes_valides)} validée(s) · "
@@ -363,8 +404,9 @@ class FenetreRapport(tk.Toplevel):
             el = p.etat_ligne(l)
             self.detail.insert("", "end", iid=f"{normaliser_id(l.id_imm)}{_SEPARATEUR_IID}{l.ligne}",
                                tags=(el.cle,),
-                               values=(l.id_imm, l.id_erreur, l.ligne, f"{el.icone} {el.libelle}", l.audit,
-                                       l.date_audit, l.auditeur, l.validation, l.motifs))
+                               values=(l.id_imm, l.id_erreur, l.ligne, f"{el.icone} {el.libelle}",
+                                       *(l.valeur(col, self.rapport.colonnes) for col in self._colonnes_valeurs),
+                                       l.motifs))
         ids = c.ids_non_valides
         self.btn_copier_commune.config(state="normal" if ids else "disabled",
                                        text=f"📋 Copier les ID non valides ({p.nombre(len(ids))})")

@@ -733,3 +733,47 @@ def test_messages_d_erreur_sharepoint_deux_formats():
     assert rest._message_erreur('{"odata.error":{"message":{"value":"Accès refusé"}}}') == "Accès refusé"
     assert rest._message_erreur('{"error":{"code":"x","message":"Bloqué"}}') == "Bloqué"
     assert rest._message_erreur("<html>", "Forbidden") == "Forbidden"
+
+
+# ── Rapidité (comme dispatch_data_by_id) ──────────────────────────
+def test_ecriture_jeton_garde_et_une_seule_requete_de_lecture(client, racine, serveur, tmp_path):
+    """Écrire un fichier : 1 lecture (l'ETag vient de la réponse) + 1 envoi ; le jeton de
+    formulaire n'est demandé qu'une fois pour toute la série, et redemandé s'il est refusé."""
+    srv, faux = serveur
+    chemin = f"{DOSSIER}/Dep13/13001/audit_13001.xlsx"
+    for _ in range(3):
+        avant = len(faux.appels)
+        etag = client.telecharger_version(chemin, str(tmp_path / "f.xlsx"))
+        client.remplacer(chemin, (tmp_path / "f.xlsx").read_bytes(), etag)
+        assert len(faux.appels) - avant <= 3                  # (+ jeton au premier tour seulement)
+    assert sum("contextinfo" in a for a in faux.appels) == 1
+    assert not any("ETag" in a and "$select" in a for a in faux.appels)       # plus de relecture d'état
+    # Jeton expiré côté serveur : refusé (403), redemandé une fois, l'écriture passe
+    client._jetons = {k: ("jeton-perime", v[1]) for k, v in client._jetons.items()}
+    etag = client.telecharger_version(chemin, str(tmp_path / "f.xlsx"))
+    client.remplacer(chemin, (tmp_path / "f.xlsx").read_bytes(), etag)
+    assert sum("contextinfo" in a for a in faux.appels) == 2
+
+
+def test_peu_de_communes_verifiees_directement_beaucoup_par_un_parcours(source_api, serveur, racine):
+    """≤ 40 communes : leur dossier est interrogé directement, sans parcourir la racine."""
+    from avf.services.detection import verifier_communes
+    srv, faux = serveur
+    acces = sp.AccesApi(source_api)
+
+    def existe(dossier):
+        return acces.existe(os.path.basename(dossier.rstrip("\\/")))
+    existe.preparer = acces.preparer
+    r = verifier_communes(racine, ["13001", "2A004", "99999"], existe)
+    assert [c.code for c in r.trouvees] == ["13001", "2A004"] and r.absentes == ["99999"]
+    assert len(faux.appels) == 3                              # une requête par commune, aucun parcours
+    assert not any(a.endswith("/Folders?$select=Name&$top=5000") for a in faux.appels)
+    # Au-delà du seuil : un seul parcours, puis plus aucune requête
+    acces2 = sp.AccesApi(source_api)
+    acces2.SEUIL_PARCOURS = 1
+    existe.preparer = acces2.preparer
+    faux.appels.clear()
+    acces2.preparer(["13001", "2A004"])
+    nb = len(faux.appels)
+    assert any(a.endswith("/Folders?$select=Name&$top=5000") for a in faux.appels)
+    assert acces2.existe("13001") and not acces2.existe("99999") and len(faux.appels) == nb

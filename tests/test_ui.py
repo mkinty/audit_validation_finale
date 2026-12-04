@@ -1043,3 +1043,50 @@ def test_dialogue_regles_ppt(app, tmp_path, monkeypatch):
     r = d.resultat
     assert r.analyse.valeur == "Constat : {Remarque}" and r.lien.valeur == "https://maps/{id_erreur}"
     assert [x.rechercher for x in r.regles] == ["IPE OK"]
+
+
+def test_detail_affiche_les_colonnes_des_regles_apres_mise_a_jour(app, racine, tmp_path):
+    """Après une mise à jour (ré-audit), le détail des lignes affiche les colonnes écrites par
+    ses règles, avec leurs valeurs ; un nouvel audit revient aux quatre colonnes contrôlées."""
+    from sna.models.regles import Action, RegleModification, ReglesConfig
+
+    preparer(app, racine, ["13001"])
+    app._lancer_audit()
+    attendre(app)
+    f = app.fenetre_rapport
+    f.arbre.selection_set("13001")
+    f.update()
+    assert f.detail["columns"] == ("imm", "id", "ligne", "statut", "audit", "date", "auditeur", "vf", "motifs")
+
+    app.params.regles = ReglesConfig(regles=[
+        RegleModification("R1", action=Action(colonne="Adresse", valeur="vérifiée")),
+        RegleModification("R2", action=Action(colonne="Auditeur", valeur="Zoé")),
+        RegleModification("R3", action=Action(colonne="adresse ", valeur="doublon ignoré"), actif=False),
+    ])
+    f._maj_tout()
+    attendre(app)
+    attendre(app)  # ré-audit
+    assert app.rapport.colonnes_maj == ["Adresse", "Auditeur"]
+    f.arbre.selection_set("13001")
+    f.var_tous.set(True)
+    f._afficher_detail()
+    assert f.detail["columns"] == ("imm", "id", "ligne", "statut", "c0", "auditeur", "motifs")
+    assert f.detail.heading("c0")["text"] == "Adresse" and f.detail.heading("auditeur")["text"] == "Auditeur"
+    valeurs = {f.detail.item(i, "values")[2]: f.detail.item(i, "values") for i in f.detail.get_children()}
+    assert valeurs["3"][4:6] == ("vérifiée", "Zoé")          # ligne non valide mise à jour
+    assert valeurs["2"][4:6] == ("1 rue A", "Alice")         # ligne déjà validée : inchangée
+    assert "Colonnes des règles de la dernière mise à jour : Adresse, Auditeur" in f.lbl_messages["text"]
+    assert "Colonnes des règles affichées : Adresse, Auditeur" in app.txt_log.get("1.0", tk.END)
+    chemin = app._exporter("csv", str(tmp_path / "apres_maj.csv"), ouvrir=False)
+    entete = open(chemin, encoding="utf-8-sig").readline().strip().split(";")
+    assert entete[6:9] == ["Adresse", "Auditeur", "Motifs"]
+    chemin = app._exporter("html", str(tmp_path / "apres_maj.html"), ouvrir=False)
+    assert "<th>Adresse</th>" in open(chemin, encoding="utf-8").read()
+
+    # Nouvel audit : retour aux quatre colonnes contrôlées
+    app._lancer_audit()
+    attendre(app)
+    f.arbre.selection_set("13001")
+    f.update()
+    assert app.rapport.colonnes_maj == []
+    assert f.detail["columns"] == ("imm", "id", "ligne", "statut", "audit", "date", "auditeur", "vf", "motifs")

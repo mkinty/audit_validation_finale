@@ -93,7 +93,11 @@ def verifier_communes(racine: str, codes: Iterable[str],
     étant les deux premiers caractères du code (cf. complete_excel_files).
     """
     resultat = VerificationCommunes()
-    for code in dict.fromkeys(normaliser_commune(c) for c in codes if str(c).strip()):   # sans doublon
+    uniques = list(dict.fromkeys(normaliser_commune(c) for c in codes if str(c).strip()))   # sans doublon
+    preparer = getattr(existe, "preparer", None)      # SharePoint : toutes les communes d'un coup
+    if preparer is not None:
+        preparer(uniques)
+    for code in uniques:
         dossier = dossier_commune(racine, code)
         if existe(dossier):
             resultat.trouvees.append(CommuneDetectee(

@@ -632,6 +632,7 @@ class AccesApi(AccesFichiers):
         self._dossier = ""
         self._compteur = 0
         self._fichiers: dict[str, list[dict]] = {}
+        self._presence: dict[str, bool] = {}     # commune → dossier présent (vérification directe)
         self._verrou = threading.Lock()
         self.interdit = ""          # accès conditionnel : téléchargement refusé une fois → arrêt
 
@@ -669,9 +670,33 @@ class AccesApi(AccesFichiers):
         return [{"chemin": self.client.url(f"{dossier}/{nom}"), "date": date}
                 for nom, date in rest.copies_de_conflit(self._liste(commune))]
 
+    # Comme dispatch_data_by_id : peu de communes → leur dossier est interrogé directement
+    # (en parallèle) ; au-delà, un seul parcours de toute la racine, gardé en mémoire.
+    SEUIL_PARCOURS = 40
+
+    def preparer(self, codes: list[str]) -> None:
+        """Vérifie d'un coup l'existence des dossiers de ``codes`` (avant des ``existe``)."""
+        codes = [c.strip().upper() for c in codes if c.strip()]
+        en_memoire = getattr(self.client, "arborescence_en_memoire", lambda _r: None)(self.racine)
+        if not codes or en_memoire is not None:
+            return                                    # arborescence récente : aucune requête
+        if len(codes) > self.SEUIL_PARCOURS:
+            self.client.arborescence(self.racine)
+            return
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(8, len(codes))) as pool:
+            presents = list(pool.map(lambda c: self.client.dossier_existe(self._dossier_commune(c)), codes))
+        with self._verrou:
+            self._presence.update(zip(codes, presents))
+
     def existe(self, commune: str) -> bool:
-        """Par l'arborescence gardée en mémoire (un scan, puis plus aucune requête)."""
-        return commune.strip().upper() in self.client.arborescence(self.racine)
+        """Par la vérification directe de :meth:`preparer`, sinon par l'arborescence gardée en
+        mémoire (un scan, puis plus aucune requête)."""
+        code = commune.strip().upper()
+        with self._verrou:
+            if code in self._presence:
+                return self._presence[code]
+        return code in self.client.arborescence(self.racine)
 
     def adresse(self, chemin: str) -> str:
         return chemin

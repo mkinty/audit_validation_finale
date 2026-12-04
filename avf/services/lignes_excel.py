@@ -62,15 +62,30 @@ class LignesCommune:
     demandes: list[str] = field(default_factory=list)
     par_imm: bool = True
 
+    def _index(self, par_imm: bool) -> dict[str, list[LigneComplete]]:
+        """Lignes par ID (imm ou erreur), construit une fois : 1 000 ID ne font plus 1 000
+        parcours de toutes les lignes. Reconstruit si ``lignes`` a changé."""
+        cle_cache = (par_imm, id(self.lignes), len(self.lignes))
+        cache = self.__dict__.setdefault("_index_cache", {})
+        if cle_cache not in cache:
+            index: dict[str, list[LigneComplete]] = {}
+            for l in self.lignes:
+                index.setdefault(cle_id(l.id_imm if par_imm else l.id_erreur), []).append(l)
+            cache.clear()
+            cache[cle_cache] = index
+        return cache[cle_cache]
+
     def lignes_de(self, identifiant: str) -> list[LigneComplete]:
-        cle = cle_id(identifiant)
-        return [l for l in self.lignes if cle_id(l.id_imm if self.par_imm else l.id_erreur) == cle]
+        return list(self._index(self.par_imm).get(cle_id(identifiant), ()))
+
+    def lignes_de_l_id_erreur(self, id_erreur: str) -> list[LigneComplete]:
+        return list(self._index(False).get(cle_id(id_erreur), ()))
 
     @property
     def introuvables(self) -> list[str]:
         if self.erreur:
             return list(self.demandes)
-        presents = {cle_id(l.id_imm if self.par_imm else l.id_erreur) for l in self.lignes}
+        presents = self._index(self.par_imm)
         return [i for i in self.demandes if cle_id(i) not in presents]
 
 

@@ -44,6 +44,16 @@ class StatutAudit(Enum):
     ERREUR = "erreur"            # Onglet / colonne absent, fichier illisible…
 
 
+def cle_colonne(libelle: str) -> str:
+    """Libellé de colonne comparable (casse et espaces ignorés, comme à la lecture)."""
+    return " ".join(str(libelle).split()).casefold()
+
+
+# Valeur d'une colonne affichée qui n'a pas été lue pour cette ligne (colonne absente du
+# fichier, ou commune non ré-auditée depuis la mise à jour).
+NON_LUE = "—"
+
+
 def est_vide(valeur) -> bool:
     """Vrai si une cellule est considérée comme non renseignée (espaces seuls = vide)."""
     return valeur is None or str(valeur).strip() == ""
@@ -69,6 +79,19 @@ class LigneAudit:
     date_audit: str = ""
     auditeur: str = ""
     anomalies: list[Anomalie] = field(default_factory=list)
+    # Autres colonnes lues (celles des règles de la mise à jour) : {libellé de la règle: valeur}.
+    valeurs: dict[str, str] = field(default_factory=dict)
+
+    def valeur(self, colonne: str, colonnes: ColonnesAudit | None = None) -> str:
+        """Valeur de ``colonne`` pour cette ligne : colonne lue en plus, ou l'une des quatre
+        colonnes contrôlées ; :data:`NON_LUE` si elle n'a pas été lue."""
+        if colonne in self.valeurs:
+            return self.valeurs[colonne]
+        cle = cle_colonne(colonne)
+        for nom, libelle in (colonnes or ColonnesAudit()).controlees().items():
+            if cle_colonne(libelle) == cle:
+                return getattr(self, nom)
+        return NON_LUE
 
     @property
     def valide(self) -> bool:
@@ -244,6 +267,19 @@ class RapportAudit:
     date: datetime = field(default_factory=datetime.now)
     duree: float = 0.0
     source: SourceAudit | None = None   # None : dossier local (rapports antérieurs, tests)
+    # Colonnes écrites par les règles de la dernière mise à jour (ré-audit qui la suit) :
+    # le détail des lignes les affiche à la place des quatre colonnes contrôlées.
+    colonnes_maj: list[str] = field(default_factory=list)
+
+    @property
+    def colonnes_affichees(self) -> list[str]:
+        """Colonnes de valeurs du détail des lignes : celles des règles de la dernière mise à
+        jour, à défaut les quatre colonnes contrôlées (Audit, Date audit, Auditeur, Validation finale)."""
+        return list(self.colonnes_maj) or list(self.colonnes.controlees().values())
+
+    @property
+    def apres_mise_a_jour(self) -> bool:
+        return bool(self.colonnes_maj)
 
     # ── Périmètre : communes entières, ou ID erreur saisis ────────
     @property

@@ -24,6 +24,7 @@ from html import escape
 import json
 
 from ..models.audit import NON_VALIDES, AuditCommune, LigneAudit, RapportAudit
+from ..models.colonnes import ColonnesAudit
 from sna.services.identifiants import normaliser_id
 
 from . import presentation as p
@@ -58,7 +59,8 @@ def _entete(r: RapportAudit) -> str:
     c = r.colonnes
     colonnes = ", ".join(
         f"<code>{escape(n)}</code>"
-        for n in (c.id_imm, r.colonne_id, c.audit, c.date_audit, c.auditeur, c.validation)
+        for n in dict.fromkeys((c.id_imm, r.colonne_id, c.audit, c.date_audit, c.auditeur, c.validation,
+                                *r.colonnes_maj))
     )
     criteres = " · ".join(escape(t) for t in p.libelles_criteres(c).values())
     return (
@@ -227,12 +229,13 @@ def _detail(c: AuditCommune, r: RapportAudit) -> str:
         )
     col = r.colonnes
     doublons = {i.identifiant for i in c.identifiables if i.doublon}
-    lignes = "".join(_ligne_detail(l, normaliser_id(l.id_imm) in doublons) for l in c.lignes)
+    affichees = r.colonnes_affichees
+    lignes = "".join(_ligne_detail(l, normaliser_id(l.id_imm) in doublons, affichees, col) for l in c.lignes)
     morceaux.append(
         '<table class="table-detail"><thead><tr>'
         f"<th>{escape(col.id_imm)}</th><th>{escape(r.colonne_id)}</th><th class=\"num\">Ligne</th><th>Statut</th>"
-        f"<th>{escape(col.audit)}</th><th>{escape(col.date_audit)}</th><th>{escape(col.auditeur)}</th>"
-        f"<th>{escape(col.validation)}</th><th>Motifs</th>"
+        + "".join(f"<th>{escape(nom)}</th>" for nom in affichees)
+        + "<th>Motifs</th>"
         f"</tr></thead><tbody>{lignes}</tbody></table>"
         f'<p class="aucune-ligne muet">Aucune ligne non valide — cocher « Afficher aussi les '
         f'validées » pour voir les {p.nombre(c.nb_lignes)} ligne(s).</p>'
@@ -240,7 +243,7 @@ def _detail(c: AuditCommune, r: RapportAudit) -> str:
     return "".join(morceaux)
 
 
-def _ligne_detail(l: LigneAudit, doublon: bool) -> str:
+def _ligne_detail(l: LigneAudit, doublon: bool, affichees=None, colonnes=None) -> str:
     e = p.etat_ligne(l)
     marque = ' <span class="doublon" title="ID imm présent sur plusieurs lignes (doublon)">×2+</span>' if doublon else ""
     return (
@@ -248,11 +251,9 @@ def _ligne_detail(l: LigneAudit, doublon: bool) -> str:
         f'<td><code>{escape(l.id_erreur) or _VIDE}</code></td>'
         f'<td class="num">{l.ligne}</td>'
         f'<td><span class="statut statut-{e.cle}">{e.icone} {e.libelle}</span></td>'
-        f"<td>{escape(l.audit) or _VIDE}</td>"
-        f"<td>{escape(l.date_audit) or _VIDE}</td>"
-        f"<td>{escape(l.auditeur) or _VIDE}</td>"
-        f"<td>{escape(l.validation) or _VIDE}</td>"
-        f'<td class="motifs">{escape(l.motifs) or _VIDE}</td></tr>'
+        + "".join(f"<td>{escape(l.valeur(nom, colonnes)) or _VIDE}</td>"
+                  for nom in (affichees or (colonnes or ColonnesAudit()).controlees().values()))
+        + f'<td class="motifs">{escape(l.motifs) or _VIDE}</td></tr>'
     )
 
 

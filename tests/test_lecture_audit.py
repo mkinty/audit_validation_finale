@@ -186,3 +186,21 @@ def test_gros_fichier(tmp_path):
 ])
 def test_formater_valeur(valeur, en_date, brut, attendu):
     assert formater_valeur(valeur, en_date=en_date, brut=brut) == attendu
+
+
+@pytest.mark.parametrize("mode", ["rapide", "openpyxl"])
+def test_colonnes_des_regles_lues_en_plus(racine, monkeypatch, mode):
+    """Ré-audit après mise à jour : les colonnes des règles sont lues en plus (nom ou lettre),
+    une colonne absente donne un avertissement, jamais un échec ; les dates sont formatées."""
+    if mode == "openpyxl":
+        monkeypatch.setattr(lecture_audit, "_lire_rapide",
+                            lambda *a, **k: (_ for _ in ()).throw(LectureImpossible("forcé")))
+    lecture = lire_audit(_chemin(racine, "13", "13001"), "ID erreur", ColonnesAudit(),
+                         supplementaires=["Adresse", "Date audit", "B", "Remarque"])
+    premiere = lecture.lignes[0]
+    assert premiere.valeurs == {"Adresse": "1 rue A", "Date audit": "12/03/2026", "B": "1 rue A"}
+    assert premiere.valeur("Adresse") == "1 rue A"
+    assert premiere.valeur("auditeur ") == "Alice"          # colonne contrôlée, casse ignorée
+    assert premiere.valeur("Remarque") == "—"               # absente : non lue
+    assert any("« Remarque »" in a and "introuvable" in a for a in lecture.avertissements)
+    assert _resume(lecture) == ATTENDU_13001[:len(lecture.lignes)]
