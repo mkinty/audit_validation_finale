@@ -50,7 +50,8 @@ from ..services.export import (
     FORMATS, exporter, exporter_texte, nom_fichier_defaut, ouvrir_dans_navigateur, ouvrir_fichier,
 )
 from ..services.mise_a_jour import (
-    EcritureSharePointImpossible, colonnes_des_regles, groupes_depuis_rapport, mettre_a_jour, preparer_regles,
+    EcritureSharePointImpossible, avec_regles_de_validation, colonnes_de_validation_non_ecrites,
+    colonnes_des_regles, groupes_depuis_rapport, mettre_a_jour, preparer_regles, regles_de_validation,
 )
 from ..services.lignes_excel import bilan_lignes, generer_csv_lignes, lire_communes
 from ..services.ppt import mettre_a_jour_ppts
@@ -1093,6 +1094,9 @@ class Application(tk.Tk):
             messagebox.showwarning("Mise à jour", "Aucune règle applicable : ouvrez « ⚙️ Réglage des "
                                    "valeurs » pour les renseigner.", parent=parent)
             return
+        regles = self._completer_validation(regles, parent)
+        if regles is None:
+            return
 
         simulation = self.var_simulation.get()
         ecriture = self._ecriture_pour(source, simulation, parent)
@@ -1140,6 +1144,35 @@ class Application(tk.Tk):
             self._echec_mise_a_jour(exc)
             return
         self.planifier(lambda: self._fin_mise_a_jour(bilan, reauditer))
+
+    def _completer_validation(self, regles: ReglesConfig, parent) -> ReglesConfig | None:
+        """Règles sans Audit / Date audit / Auditeur / Validation finale : les lignes non valides
+        à cause de ces colonnes le resteraient, et la mise à jour finirait sur « 0 modification »
+        si les autres valeurs sont déjà présentes. Propose d'ajouter, pour cette mise à jour,
+        des règles de validation qui ne remplacent jamais une valeur déjà valide.
+        ``None`` : annulé."""
+        manquantes = colonnes_de_validation_non_ecrites(regles, self.params.colonnes)
+        if not manquantes:
+            return regles
+        ajouts = regles_de_validation(manquantes, self.params.colonnes)
+        reponse = messagebox.askyesnocancel(
+            "Colonnes de validation non mises à jour",
+            "Vos règles (étape 4) n'écrivent pas : " + ", ".join(manquantes) + ".\n\n"
+            "Or une ligne n'est validée que si ces colonnes sont renseignées : les lignes où elles sont "
+            "vides resteront non valides, et la mise à jour peut finir sur « 0 modification » si les "
+            "valeurs de vos règles sont déjà dans le fichier.\n\n"
+            "Ajouter pour cette mise à jour les règles de validation suivantes ?\n"
+            + "\n".join(f"   {r.resume().replace(' (actif)', '')}" for r in ajouts)
+            + "\n\n(Une valeur déjà valide — « KO », date ou auditeur saisis — n'est jamais remplacée.)\n\n"
+            "Oui : les ajouter · Non : mettre à jour sans elles · Annuler",
+            parent=parent)
+        if reponse is None:
+            return None
+        if not reponse:
+            self.journaliser("ℹ Mise à jour sans règle pour : " + ", ".join(manquantes)
+                             + " — les lignes où elles sont vides resteront non valides", Couleurs.AVERTISSEMENT)
+            return regles
+        return avec_regles_de_validation(regles, self.params.colonnes)
 
     def _maj_excel(self, groupes, regles, source, simulation, via_excel, colonne_id):
         """Mise à jour des fichiers audit (moteur de complete_excel_files) — thread de fond."""
@@ -1231,6 +1264,10 @@ class Application(tk.Tk):
             messagebox.showwarning("Mise à jour", "Aucune règle applicable : ouvrez « ⚙️ Réglage des valeurs » "
                                    "(étape 4), ou cochez « 🖼 Mettre à jour les PPT ».", parent=self)
             return
+        if regles.actives:
+            regles = self._completer_validation(regles, self)
+            if regles is None:
+                return
         source = self._source()
         simulation = self.var_simulation.get()
         via_excel = par_api = False
@@ -1665,6 +1702,10 @@ def _ligne_maj(r: ResultatCommune) -> tuple[str, str]:
              f"{r.resume_ids()} · {r.resume_duree()}")
     if r.resume_detail():
         texte += f"  [{r.resume_detail()}]"
+    if not r.nb_modifications and r.nb_lignes:
+        couleur = Couleurs.AVERTISSEMENT
+        texte += ("\n   ↳ 0 modification : les lignes ont été trouvées, mais chaque règle y trouve déjà sa "
+                  "valeur (ou sa condition n'est remplie sur aucune ligne) — rien à écrire")
     if r.ids_absents:
         couleur = Couleurs.AVERTISSEMENT
         texte += "\n   ↳ introuvables : " + ", ".join(r.ids_absents[:8])

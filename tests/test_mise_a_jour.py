@@ -342,3 +342,34 @@ def test_par_id_erreur_toutes_les_lignes_seraient_touchees(tmp_path):
     ])
     mettre_a_jour({"38071": ["38071_146"]}, ReglesConfig.defaut(), racine)   # colonne « ID erreur »
     assert _valeurs(chemin)[0]["Auditeur"] == "Validation en masse"           # le logement validé écrasé
+
+
+def test_regles_qui_n_ecrivent_pas_la_validation_completees_sans_ecraser(racine, tmp_path):
+    """Cas réel (94078) : des règles qui n'écrivent qu'une autre colonne, déjà renseignée,
+    donnent « 0 modification » et laissent les lignes non valides. Complétées des règles de
+    validation, les lignes deviennent valides, sans remplacer une valeur déjà valide."""
+    from avf.models.colonnes import ColonnesAudit
+    from avf.services.mise_a_jour import avec_regles_de_validation, colonnes_de_validation_non_ecrites
+
+    colonnes = ColonnesAudit()
+    regles = ReglesConfig(colonne_id=IMM, regles=[
+        RegleModification("R1", action=Action(colonne="Adresse", valeur="3 rue A")),   # déjà la valeur de 13001_3
+    ])
+    ids = [imm("13001", 4)]                                          # 13001_3 : Audit KO, Bob, date et VF vides
+    attente = str(tmp_path / "attente.json")
+    bilan = mettre_a_jour({"13001": ids}, regles, racine, colonne_id=IMM, fichier_attente=attente)
+    assert bilan.nb_modifications == 0                              # « 0 modification » : déjà la valeur
+    assert colonnes_de_validation_non_ecrites(regles, colonnes) == ["Audit", "Date audit", "Auditeur",
+                                                                   "Validation finale"]
+
+    completees = avec_regles_de_validation(regles, colonnes, aujourd_hui=date(2026, 12, 4))
+    assert [r.code for r in completees.regles] == ["R1", "V1", "V2", "V3", "V4"]
+    assert colonnes_de_validation_non_ecrites(completees, colonnes) == []
+    bilan = mettre_a_jour({"13001": ids}, completees, racine, colonne_id=IMM, fichier_attente=attente)
+    assert bilan.resultats[0].detail == {"R1": 0, "V1": 0, "V2": 1, "V3": 0, "V4": 1}
+    ligne = next(l for l in _valeurs(os.path.join(racine, "Dep13", "13001", "audit_13001.xlsx"))
+                 if l[IMM] == imm("13001", 4))
+    assert (ligne["Audit"], ligne["Auditeur"], ligne["Validation finale"]) == ("KO", "Bob", "OK")   # KO et Bob gardés
+    assert ligne["Date audit"] in ("04/12/2026", datetime(2026, 12, 4))
+    rapport = auditer_communes(["13001"], racine, ids={"13001": ids}, type_ids="id_imm")
+    assert rapport.nb_lignes_non_valides == 0

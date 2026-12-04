@@ -31,13 +31,14 @@ from datetime import date
 import time
 
 from sna.models.base import ResultatCommune, Statut
-from sna.models.regles import ReglesConfig, SourceValeur
+from sna.models.regles import Action, Condition, RegleModification, ReglesConfig, SourceValeur
 from sna.services import attente
 from sna.services.colonnes_excel import normaliser
 from sna.services.excel_com import SessionExcel, excel_disponible
 from sna.services.traitement import traiter_communes
 
 from ..models.audit import RapportAudit
+from ..models.colonnes import ColonnesAudit
 from ..models.source import API, EXCEL, URL, SourceAudit
 from .ecriture import SessionEcriture
 
@@ -124,6 +125,54 @@ def colonnes_des_regles(regles: ReglesConfig | None) -> list[str]:
         if cible:
             vues.setdefault(normaliser(cible), cible)
     return list(vues.values())
+
+
+def colonnes_de_validation_non_ecrites(regles: ReglesConfig | None, colonnes: ColonnesAudit) -> list[str]:
+    """Colonnes contrôlées (Audit, Date audit, Auditeur, Validation finale) qu'aucune règle
+    active n'écrit : une ligne non valide à cause d'elles le reste après la mise à jour, qui
+    peut alors finir sur « 0 modification » (valeurs des autres colonnes déjà présentes)."""
+    ecrites = {normaliser(c) for c in colonnes_des_regles(regles)}
+    return [libelle for libelle in colonnes.controlees().values() if normaliser(libelle) not in ecrites]
+
+
+AUDITEUR_PAR_DEFAUT = "Validation en masse"
+
+
+def regles_de_validation(manquantes: Sequence[str], colonnes: ColonnesAudit, auditeur: str = AUDITEUR_PAR_DEFAUT,
+                         aujourd_hui: date | None = None) -> list[RegleModification]:
+    """Règles qui rendent valides les colonnes contrôlées ``manquantes``, **sans écraser une
+    valeur déjà valide** (un « KO », une date ou un auditeur déjà saisis sont conservés) :
+
+        Audit              ← 1re valeur acceptée (OK), si sa valeur n'est pas déjà acceptée
+        Date audit         ← date du jour, si vide
+        Auditeur           ← ``auditeur``, si vide
+        Validation finale  ← 1re valeur acceptée (OK), si sa valeur n'est pas déjà acceptée
+    """
+    jour = (aujourd_hui or date.today()).strftime("%d/%m/%Y")
+    voulues = {normaliser(m) for m in manquantes}
+
+    def sauf(colonne: str, acceptees) -> list[Condition]:
+        return [Condition(colonne, "≠", droite=v) for v in acceptees]
+
+    candidates = [
+        (colonnes.audit, colonnes.valeurs_audit[0], sauf(colonnes.audit, colonnes.valeurs_audit)),
+        (colonnes.date_audit, jour, [Condition(colonnes.date_audit, "vide")]),
+        (colonnes.auditeur, auditeur, [Condition(colonnes.auditeur, "vide")]),
+        (colonnes.validation, colonnes.valeurs_validation[0], sauf(colonnes.validation, colonnes.valeurs_validation)),
+    ]
+    return [
+        RegleModification(f"V{rang}", libelle=f"Validation : {colonne}", action=Action(colonne=colonne, valeur=valeur),
+                          conditions=conditions, exact=False)
+        for rang, (colonne, valeur, conditions) in enumerate(candidates, start=1)
+        if normaliser(colonne) in voulues
+    ]
+
+
+def avec_regles_de_validation(regles: ReglesConfig, colonnes: ColonnesAudit, **kw) -> ReglesConfig:
+    """Copie de ``regles`` complétée des règles de validation des colonnes qu'elles n'écrivent pas."""
+    copie = ReglesConfig.from_dict(regles.to_dict())
+    copie.regles.extend(regles_de_validation(colonnes_de_validation_non_ecrites(regles, colonnes), colonnes, **kw))
+    return copie
 
 
 # ── Exécution ─────────────────────────────────────────────────────

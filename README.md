@@ -79,6 +79,24 @@ synchronisation et sans Excel, et plusieurs fichiers sont lus à la fois.
   valide.
 - **Communication avec Edge** : elle passe par son protocole de débogage, ouvert
   uniquement en local (127.0.0.1).
+- **Rapidité de la connexion** (mêmes corrections que dispatch_data_by_id, mesurées sur
+  ce poste, en lecture seule) :
+  - *Lanceur d'Edge détaché.* Le lanceur d'Edge rend la main aussitôt (code 0) et le
+    navigateur tourne dans un autre processus. L'outil prenait cela pour un échec :
+    fermeture des Edge du profil par PowerShell (3,3 s), relance, nouvel échec, et un Edge
+    invisible laissé ouvert. Le navigateur est désormais suivi par son port de débogage :
+    démarrage en 1,5 s.
+  - *Edge de l'outil resté ouvert* (arrêt brutal) : il est fermé par son port de débogage
+    en une fraction de seconde, sans PowerShell.
+  - *Session expirée.* Quand la page reste sur la page d'identification de l'entreprise,
+    la vérification sans fenêtre s'arrête au bout de 4 s au lieu de 15 s, et la fenêtre de
+    connexion s'ouvre plus tôt.
+  - *Pendant l'identification,* l'API n'est appelée que si le navigateur a un cookie de
+    session SharePoint ou affiche une page SharePoint. Chaque essai dure 15 s au plus.
+  - *Une fois connecté en direct,* le navigateur invisible se ferme en arrière-plan,
+    au lieu de bloquer environ 4 s.
+  - *En passant par le navigateur,* l'onglet SharePoint est mémorisé 30 s : chaque
+    requête ne relit plus la liste des onglets.
 - **Poste d'entreprise : passage par le navigateur.** Sur certains postes, Edge est
   connecté à SharePoint (souvent automatiquement), mais l'outil ne l'atteint pas
   directement : proxy à configuration automatique (PAC), inspection SSL, ou session liée
@@ -666,6 +684,32 @@ Options :
 Une confirmation récapitule les règles, le nombre d'ID et de communes, le mode
 d'écriture et les communes qui seront refusées pour conflit.
 
+**Règles qui n'écrivent pas les colonnes de validation.** Une ligne n'est validée que si
+Audit, Date audit, Auditeur et Validation finale sont renseignés. Des règles qui n'écrivent
+que d'autres colonnes (par exemple « Analyse nombre de Logement », « Remarque ») laissent
+ces lignes non valides. Si leurs valeurs sont déjà dans le fichier, la mise à jour finit sur
+**« 0 modification »**. C'était le cas de 94078 : 877 lignes sur 1 064 avaient les quatre
+colonnes vides, et les trois règles configurées trouvaient déjà leurs valeurs partout.
+
+Désormais, avant d'écrire, l'outil liste les colonnes de validation qu'aucune règle active
+n'écrit. Il propose d'ajouter, **pour cette mise à jour seulement**, des règles qui ne
+remplacent jamais une valeur déjà valide :
+
+| Règle | Écrit | Seulement si |
+|---|---|---|
+| V1 | Audit ← OK | Audit n'est ni OK ni KO |
+| V2 | Date audit ← date du jour | Date audit est vide |
+| V3 | Auditeur ← Validation en masse | Auditeur est vide |
+| V4 | Validation finale ← OK | Validation finale n'est pas OK |
+
+- **Oui** : les règles sont ajoutées. Sur une copie de 94078, cela donne 3 508 cellules
+  écrites, puis 1 064 lignes validées au ré-audit.
+- **Non** : la mise à jour se fait sans elles, et le journal le signale.
+- **Annuler** : rien n'est fait.
+
+Une commune dont les lignes sont trouvées mais où aucune cellule ne change est expliquée au
+journal : « 0 modification : … chaque règle y trouve déjà sa valeur ».
+
 ## Installation et lancement
 
 ```bash
@@ -719,7 +763,7 @@ audit_validation_finale/
 .venv\Scripts\python -m pytest
 ```
 
-622 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
+626 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
 critères de validité (dates en texte, casse, valeurs acceptées), audit par ligne et par
 ID, rapport HTML (structure, échappement, données de copie par catégorie), exports
 Excel et CSV, import de listes (txt, csv, xlsx), réactivité de l'interface avec de longues listes (liste réelle de 320 codes INSEE), identification par ID imm (ID erreur partagé par plusieurs logements, doublons, lignes sans ID imm, migration de configuration), audit limité à des ID erreur ou ID imm saisis, connexion SharePoint par le navigateur, audit et mise à jour par l'API (faux serveur SharePoint local : versions, verrous, modification concurrente), source SharePoint (formats de lien, WebDAV, bibliothèque synchronisée,

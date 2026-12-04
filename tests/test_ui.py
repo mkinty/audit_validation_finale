@@ -57,6 +57,8 @@ def dialogues(monkeypatch):
     for nom in ("showinfo", "showwarning", "showerror"):
         monkeypatch.setattr(module_app.messagebox, nom, repondre(None))
     monkeypatch.setattr(module_app.messagebox, "askyesno", repondre(True))
+    # « Ajouter les règles de validation ? » : Non par défaut (les règles du test sont gardées telles quelles)
+    monkeypatch.setattr(module_app.messagebox, "askyesnocancel", repondre(False))
     # Jamais de vraie fenêtre « Enregistrer sous » (elle bloquerait les tests) : annulée par défaut
     monkeypatch.setattr(module_app.filedialog, "asksaveasfilename", lambda **kw: "")
     monkeypatch.setattr(module_app, "ouvrir_dans_navigateur", lambda chemin: True)
@@ -1090,3 +1092,33 @@ def test_detail_affiche_les_colonnes_des_regles_apres_mise_a_jour(app, racine, t
     f.update()
     assert app.rapport.colonnes_maj == []
     assert f.detail["columns"] == ("imm", "id", "ligne", "statut", "audit", "date", "auditeur", "vf", "motifs")
+
+
+def test_mise_a_jour_propose_les_regles_de_validation_manquantes(app, racine, monkeypatch, dialogues):
+    """Règles sans Audit / Date audit / Auditeur / Validation finale : la mise à jour propose de
+    les compléter ; « Non » laisse « 0 modification » expliqué au journal, « Oui » valide les lignes."""
+    from sna.models.regles import Action, RegleModification, ReglesConfig
+
+    preparer(app, racine, ["13001"])
+    app._lancer_audit()
+    attendre(app)
+    app.params.regles = ReglesConfig(regles=[
+        RegleModification("R1", action=Action(colonne="Adresse", valeur="identique")),
+    ])
+    reponses = iter([False, True])
+    monkeypatch.setattr(module_app.messagebox, "askyesnocancel",
+                        lambda titre, message="", **kw: (dialogues.append((titre, message)), next(reponses))[1])
+    app._lancer_mise_a_jour()
+    attendre(app)
+    attendre(app)
+    titre, message = next(d for d in dialogues if d[0] == "Colonnes de validation non mises à jour")
+    assert "Audit, Date audit, Auditeur, Validation finale" in message and "V4" in message
+    journal = app.txt_log.get("1.0", tk.END)
+    assert "Mise à jour sans règle pour : Audit" in journal
+    assert app.rapport.nb_lignes_non_valides == 5                   # rien n'a validé les lignes
+
+    app._lancer_mise_a_jour()                                     # « Oui » : règles de validation ajoutées
+    attendre(app)
+    attendre(app)
+    assert app.rapport.nb_lignes_non_valides == 0
+    assert "V1" in app.txt_log.get("1.0", tk.END)

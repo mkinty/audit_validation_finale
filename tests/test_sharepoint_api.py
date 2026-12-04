@@ -777,3 +777,79 @@ def test_peu_de_communes_verifiees_directement_beaucoup_par_un_parcours(source_a
     nb = len(faux.appels)
     assert any(a.endswith("/Folders?$select=Name&$top=5000") for a in faux.appels)
     assert acces2.existe("13001") and not acces2.existe("99999") and len(faux.appels) == nb
+
+
+class _NavigateurBloqueSurIdentification(_FauxNavigateur):
+    """Session expirée : la page invisible reste sur le fournisseur d'identité, sans cookie de session."""
+
+    def cookies(self):
+        self.releves += 1
+        return [{"name": "RpsContextCookie", "value": "x", "domain": HOTE, "expires": -1}]
+
+    def page_sur(self, hote):
+        return None
+
+    def url_courante(self):
+        return "https://adfs.example.fr/adfs/ls/?wa=wsignin1.0"
+
+
+def test_identification_requise_detectee_sans_attendre_la_fin(monkeypatch):
+    """Page d'identification immobile : la vérification silencieuse s'arrête tout de suite
+    (au lieu de ses 15 s), et l'API n'est jamais appelée sans cookie de session."""
+    monkeypatch.setattr(sp.time, "sleep", lambda s: None)
+    monkeypatch.setattr(sp, "IDENTIFICATION_REQUISE_S", 0)
+    appels = []
+
+    def client_factory(hote, cookies):
+        appels.append(cookies)
+        raise AssertionError("aucun appel à l'API sans session")
+
+    with pytest.raises(rest.AuthentificationRequise):
+        sp.connecter_navigateur(LIEN, interactif=False, delai_silencieux_s=3600,
+                                fabrique=lambda url, visible=True: _NavigateurBloqueSurIdentification(url, visible),
+                                client_factory=client_factory)
+    assert appels == []
+
+
+def test_lanceur_d_edge_detache_suivi_par_son_port(tmp_path, monkeypatch):
+    """Le lanceur d'Edge rend la main (code 0) et le navigateur tourne dans un autre processus :
+    il est suivi par son port de débogage, sans fermeture ni relance (avant : échec après ≈ 4 s)."""
+    from avf.services import navigateur as nav_mod
+
+    class Lanceur:
+        def poll(self):
+            return 0
+
+    profil = tmp_path / "profil"
+
+    def popen(arguments, **kw):
+        (profil / "DevToolsActivePort").write_text("4242\n/devtools/browser/x\n", encoding="utf-8")
+        return Lanceur()
+
+    port_ouvert = [True]
+
+    class Reponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b'{"webSocketDebuggerUrl": "ws://127.0.0.1:4242/devtools/browser/x"}'
+
+    def urlopen(url, timeout=None):
+        if not port_ouvert[0]:
+            raise OSError("port fermé")
+        return Reponse()
+
+    monkeypatch.setattr(nav_mod.subprocess, "Popen", popen)
+    monkeypatch.setattr(nav_mod.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(nav_mod, "_fermer_orphelin", lambda fichier: None)
+    monkeypatch.setattr(nav_mod, "fermer_navigateurs_du_profil",
+                        lambda p: (_ for _ in ()).throw(AssertionError("aucune fermeture forcée")))
+    nav = nav_mod.NavigateurPilote("https://x", visible=False, profil=str(profil), executable="edge.exe")
+    nav.demarrer()
+    assert nav.port == 4242 and nav.ouvert()
+    port_ouvert[0] = False                       # le navigateur s'est fermé
+    assert not nav.ouvert()
