@@ -844,6 +844,27 @@ class SessionApi:
         raise rest.VersionModifiee(
             f"fichier enregistré par d'autres à chaque tentative ({self.TENTATIVES}) : rejouez plus tard")
 
+    def reste_sur_serveur(self, fichier: str, config, ids_erreur) -> int | None:
+        """Nombre de cellules que les règles changeraient encore dans la **version du serveur**
+        (0 : à jour) ; ``None`` si elle n'a pas pu être relue (téléchargement interdit…).
+
+        Sert à contrôler la co-édition Excel : Excel peut garder sa propre version du fichier
+        (enregistrée mais jamais envoyée, après un conflit d'envoi) et y trouver « les valeurs
+        déjà en place » alors que SharePoint ne les a pas."""
+        from sna.services.excel import appliquer_regles
+        if self.interdit:
+            return None
+        chemin = rest.chemin_serveur(fichier)
+        local = self._copie(fichier)
+        try:
+            self.client.telecharger(chemin, local)
+            return appliquer_regles(local, config, list(ids_erreur), simuler=True).nb_modifications
+        except rest.TelechargementInterdit as exc:
+            self.interdit = str(exc)
+            return None
+        except Exception:  # noqa: BLE001 — contrôle impossible : l'appelant le dit
+            return None
+
     def _verifier(self, chemin: str, config, bilan, dire) -> None:
         """Relit la version serveur : les règles ne doivent plus rien y changer."""
         from sna.services.excel import appliquer_regles

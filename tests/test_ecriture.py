@@ -357,3 +357,77 @@ def test_pids_excel_lit_les_pid(monkeypatch):
         stdout = b'"EXCEL.EXE","4242","Console","1","95\xff000 Ko"\r\n"EXCEL.EXE","77","Console","1","1 Ko"\r\n'
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Resultat())
     assert excel_com._pids_excel() == {4242, 77}
+
+
+# ── Version d'Excel non envoyée à SharePoint (conflit d'envoi) ───────
+class _ExcelVersionNonEnvoyee(_Excel):
+    """Excel ouvre SA version du fichier (enregistrée, jamais envoyée) : il y voit les valeurs
+    « déjà en place » et n'écrit rien — le fichier du serveur, lui, ne les a pas."""
+
+    def appliquer_regles(self, fichier, config, ids, on_etape=None):
+        self.journal.append(("excel", os.path.basename(fichier)))
+        if on_etape:
+            on_etape("valeurs déjà en place — fichier inchangé")
+        bilan = appliquer_regles(fichier, config, ids, simuler=True)
+        bilan.comptes = {k: 0 for k in bilan.comptes}       # rien écrit, rien enregistré
+        bilan.enregistre = False
+        return bilan
+
+
+class _ApiServeur(_Api):
+    """Repli « API SharePoint » factice dont la version serveur est ``fichier`` lui-même."""
+
+    def __init__(self, journal, lisible=True):
+        super().__init__(journal)
+        self.lisible = lisible
+
+    def reste_sur_serveur(self, fichier, config, ids):
+        self.journal.append(("controle", os.path.basename(fichier)))
+        return appliquer_regles(fichier, config, ids, simuler=True).nb_modifications if self.lisible else None
+
+    def appliquer_regles(self, fichier, config, ids, on_etape=None):
+        self.journal.append(("api", os.path.basename(fichier)))
+        return appliquer_regles(fichier, config, ids, on_etape=on_etape)
+
+
+def test_excel_voit_les_valeurs_mais_pas_le_serveur_ecriture_par_l_api(fichier):
+    """Cas réel (30162, 13096…) : « valeurs déjà en place » dans Excel, 0 modification, mais
+    lignes non valides au ré-audit. La version serveur est contrôlée et écrite par l'API."""
+    journal, etapes = [], []
+    with SessionEcriture(lambda: _ExcelVersionNonEnvoyee(journal), repli=_ApiServeur(journal)) as ecriture:
+        bilan = ecriture.appliquer_regles(fichier, _config(), [imm("13001", 3)], on_etape=etapes.append)
+    assert journal == [("excel", "audit_13001.xlsx"), ("controle", "audit_13001.xlsx"), ("api", "audit_13001.xlsx")]
+    assert bilan.nb_modifications == 4 and ecriture.repli_utilise
+    assert _vf(fichier)[imm("13001", 3)] == "OK"
+    assert any("la version SharePoint ne les a pas" in e and "conflit d'envoi" in e for e in etapes)
+
+
+def test_ecriture_excel_retrouvee_sur_le_serveur_pas_d_api(fichier):
+    journal, etapes = [], []
+    with SessionEcriture(lambda: _Excel(journal), repli=_ApiServeur(journal)) as ecriture:
+        ecriture.appliquer_regles(fichier, _config(), [imm("13001", 3)], on_etape=etapes.append)
+    assert ("api", "audit_13001.xlsx") not in journal and ("controle", "audit_13001.xlsx") in journal
+    assert not ecriture.repli_utilise
+
+
+def test_version_serveur_illisible_controle_signale(fichier):
+    journal, etapes = [], []
+    with SessionEcriture(lambda: _ExcelVersionNonEnvoyee(journal), repli=_ApiServeur(journal, lisible=False)) as e:
+        bilan = e.appliquer_regles(fichier, _config(), [imm("13001", 3)], on_etape=etapes.append)
+    assert bilan.nb_modifications == 0 and ("api", "audit_13001.xlsx") not in journal
+    assert any("non contrôlée" in m for m in etapes)
+
+
+def test_envoi_excel_jamais_arrive_ecriture_par_l_api(fichier, monkeypatch):
+    """Excel enregistre, mais la version serveur reste ancienne au-delà du délai d'envoi."""
+    class _ExcelEnregistreAilleurs(_Excel):
+        def appliquer_regles(self, fichier, config, ids, on_etape=None):
+            bilan = appliquer_regles(fichier, config, ids, simuler=True)
+            bilan.enregistre = True                       # « enregistré » dans sa version à lui
+            return bilan
+
+    monkeypatch.setattr(SessionEcriture, "DELAI_ENVOI_S", 0)
+    journal = []
+    with SessionEcriture(lambda: _ExcelEnregistreAilleurs(journal), repli=_ApiServeur(journal)) as ecriture:
+        ecriture.appliquer_regles(fichier, _config(), [imm("13001", 3)])
+    assert ("api", "audit_13001.xlsx") in journal and _vf(fichier)[imm("13001", 3)] == "OK"

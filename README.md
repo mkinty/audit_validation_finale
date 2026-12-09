@@ -582,6 +582,27 @@ Deux cas ne peuvent pas être forcés. Les débloquer revient à celui qui a le 
 L'API Excel de Microsoft 365, qui écrirait des cellules sans Excel, n'est pas utilisable
 avec la connexion du navigateur : elle exige une application déclarée par l'informatique.
 
+**« Valeurs déjà en place », mais lignes non valides au ré-audit : version d'Excel non
+envoyée.** Excel garde sa propre version d'un fichier SharePoint. Si l'envoi de cette version
+vers SharePoint échoue, la version d'Excel et celle du serveur divergent. Un conflit d'envoi
+en est la cause typique, quand quelqu'un a modifié le fichier entre-temps. Excel trouve alors
+les valeurs déjà en place à chaque mise à jour et n'écrit rien. SharePoint, lui, ne les a
+jamais reçues. Résultat : « 0 modification », et des lignes toujours non valides au
+ré-audit, qui lit la version du serveur. C'était le cas de 30162, 13096, 30295, 30321 et
+54329 le 09/12/2026.
+
+Désormais, en connexion navigateur, chaque écriture Excel est **contrôlée sur la version du
+serveur**. Après un enregistrement, l'outil attend jusqu'à 30 s que SharePoint la reçoive.
+- **Le serveur a les valeurs** : le journal l'indique (« ✓ valeurs présentes dans la version
+  SharePoint »).
+- **Le serveur ne les a pas** : le journal explique la divergence, et les valeurs sont écrites
+  **directement dans la version du serveur** par l'API SharePoint, puis vérifiées.
+  - Si SharePoint refuse parce que le fichier est ouvert par quelqu'un, la raison indique
+    aussi comment résoudre le conflit : ouvrir le fichier dans Excel sur ce poste et choisir
+    la version du serveur (« Ignorer » / « Supprimer la version en cache »).
+- **La version du serveur ne peut pas être relue** (téléchargement refusé) : le journal
+  signale que l'écriture n'a pas pu être contrôlée.
+
 **Lien SharePoint : ce qui diffère de « Parcourir ».** En mode « Parcourir » sur un dossier
 OneDrive, si Excel ne peut pas ouvrir l'adresse SharePoint, il ouvre la copie synchronisée, et
 OneDrive assure la co-édition. Avec un lien SharePoint, il n'y a pas de copie locale : la
@@ -763,7 +784,7 @@ audit_validation_finale/
 .venv\Scripts\python -m pytest
 ```
 
-626 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
+631 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
 critères de validité (dates en texte, casse, valeurs acceptées), audit par ligne et par
 ID, rapport HTML (structure, échappement, données de copie par catégorie), exports
 Excel et CSV, import de listes (txt, csv, xlsx), réactivité de l'interface avec de longues listes (liste réelle de 320 codes INSEE), identification par ID imm (ID erreur partagé par plusieurs logements, doublons, lignes sans ID imm, migration de configuration), audit limité à des ID erreur ou ID imm saisis, connexion SharePoint par le navigateur, audit et mise à jour par l'API (faux serveur SharePoint local : versions, verrous, modification concurrente), source SharePoint (formats de lien, WebDAV, bibliothèque synchronisée,

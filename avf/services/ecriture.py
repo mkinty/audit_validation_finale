@@ -131,7 +131,7 @@ class SessionEcriture:
         if self.prefere_excel and self._excel_pret():
             bilan = self._par_excel(fichier, config, ids, on_etape, dire)
             if bilan is not None:
-                return bilan
+                return self._controler_serveur(bilan, fichier, config, ids, on_etape, dire)
 
         self.repli_utilise = True
         if self.repli is not None:
@@ -144,7 +144,8 @@ class SessionEcriture:
             dire(f"fichier ouvert par {qui} : écriture cellule par cellule via Excel (co-édition)")
             par_excel = self._par_excel(fichier, config, ids, on_etape, dire)
             if par_excel is not None:
-                return par_excel
+                return self._controler_serveur(par_excel, fichier, config, ids, on_etape, dire,
+                                               repli_possible=False)
         if bilan is None:
             if qui:
                 bilan = BilanFichier(comptes={r.code: 0 for r in config.actives})
@@ -157,6 +158,54 @@ class SessionEcriture:
             bilan.verrouille = (f"{bilan.verrouille} — l'écriture dans un fichier ouvert passe par la "
                                 f"co-édition Excel, indisponible ({cause or self.raison_sans_excel or 'raison inconnue'})")
         return bilan
+
+    # Après un enregistrement Excel, SharePoint reçoit la version en quelques secondes :
+    # la version serveur est relue jusqu'à ce délai avant de conclure à un envoi perdu.
+    DELAI_ENVOI_S = 30
+    PAS_ENVOI_S = 3
+
+    def _controler_serveur(self, bilan: BilanFichier, fichier, config, ids, on_etape, dire,
+                           repli_possible: bool = True) -> BilanFichier:
+        """Contrôle d'une écriture Excel contre la **version du serveur** (source SharePoint).
+
+        Excel garde sa propre version d'un fichier SharePoint. Si l'envoi de cette version a
+        échoué (conflit d'envoi, version modifiée entre-temps par d'autres), Excel y trouve
+        ensuite « les valeurs déjà en place » à chaque mise à jour, alors que SharePoint ne les
+        a jamais reçues : 0 modification, et les lignes restent non valides au ré-audit. Les
+        valeurs sont alors écrites par l'API SharePoint, dans la version du serveur.
+        """
+        controle = getattr(self.repli, "reste_sur_serveur", None)
+        if controle is None or bilan.verrouille:
+            return bilan
+        import time
+        fin = time.monotonic() + (self.DELAI_ENVOI_S if bilan.enregistre else 0)
+        while True:
+            reste = controle(fichier, config, ids)
+            if not reste or time.monotonic() >= fin:
+                break
+            time.sleep(self.PAS_ENVOI_S)
+        if reste is None:
+            dire("ℹ version SharePoint non relue (téléchargement refusé ou impossible) : "
+                 "écriture Excel non contrôlée sur le serveur")
+            return bilan
+        if not reste:
+            if bilan.enregistre:
+                dire("✓ valeurs présentes dans la version SharePoint")
+            return bilan
+        quoi = "a enregistré les valeurs" if bilan.enregistre else "trouve les valeurs déjà en place"
+        dire(f"⚠ Excel {quoi}, mais la version SharePoint ne les a pas ({reste} cellule(s) à écrire) : "
+             "Excel garde une version du fichier qu'il n'a pas pu envoyer (conflit d'envoi)")
+        if not repli_possible:
+            bilan.ids_non_verifies = sorted(bilan.ids_trouves)
+            return bilan
+        dire("→ écriture directe dans la version SharePoint (API)")
+        self.repli_utilise = True
+        api = self.repli.appliquer_regles(fichier, config, ids, on_etape=on_etape)
+        if api.verrouille and "EXTRAIT" not in api.verrouille:
+            api.verrouille = (f"{api.verrouille} — et Excel garde une version non envoyée de ce fichier "
+                              "(conflit d'envoi) : ouvrez-le dans Excel sur ce poste et choisissez la version "
+                              "du serveur (« Ignorer » / « Supprimer la version en cache »), puis relancez")
+        return api
 
 
 # ── Fichier ouvert sur ce poste ou un partage : le fichier verrou d'Excel ─

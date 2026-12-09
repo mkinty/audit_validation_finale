@@ -853,3 +853,33 @@ def test_lanceur_d_edge_detache_suivi_par_son_port(tmp_path, monkeypatch):
     assert nav.port == 4242 and nav.ouvert()
     port_ouvert[0] = False                       # le navigateur s'est fermé
     assert not nav.ouvert()
+
+
+def test_version_excel_non_envoyee_corrigee_par_l_api_puis_validee(source_api, racine, serveur):
+    """Cas réel : Excel croit les valeurs en place (sa version jamais envoyée, conflit d'envoi),
+    SharePoint ne les a pas. Le contrôle de la version serveur fait écrire par l'API, et le
+    ré-audit trouve les lignes validées (avant : 0 modification et lignes non valides)."""
+    from sna.services.excel import BilanFichier
+    from sna.services.identifiants import normaliser_id
+    from tests.test_ecriture import _Excel
+
+    class _ExcelVersionNonEnvoyee(_Excel):
+        def appliquer_regles(self, fichier, config, ids, on_etape=None):
+            on_etape("valeurs déjà en place — fichier inchangé")
+            bilan = BilanFichier(comptes={r.code: 0 for r in config.actives})
+            bilan.ids_trouves = {normaliser_id(i) for i in ids}
+            return bilan
+
+    etapes = []
+    regles = ReglesConfig.from_dict({**ReglesConfig.defaut().to_dict(), "colonne_id": "ID imm"})
+    ids = [imm("13001", 3)]
+    bilan = mettre_a_jour({"13001": ids}, regles, source_api.racine, source=source_api, colonne_id="ID imm",
+                          via_excel=True, session_factory=lambda: _ExcelVersionNonEnvoyee([]),
+                          on_etape=lambda c, m: etapes.append(m))
+    assert bilan.nb_modifications == 4 and bilan.echecs == {}, etapes
+    assert any("la version SharePoint ne les a pas" in e for e in etapes), etapes
+    assert any("valeurs vérifiées sur SharePoint" in e for e in etapes)
+    with sp.acces_pour(source_api) as acces:
+        rapport = auditer_communes(["13001"], source_api.racine, source=source_api, acces=acces,
+                                   ids={"13001": ids}, type_ids="id_imm")
+    assert rapport.nb_lignes_valides == 1 and rapport.nb_lignes_non_valides == 0
