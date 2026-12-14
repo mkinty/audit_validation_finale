@@ -248,6 +248,27 @@ code INSEE, et deux formes sont reconnues, mélangeables dans une même saisie :
 | `IMB/<INSEE>/<…>` | `IMB/04112/X/04L6` | entre le **1er et le 2e « / »** : `04112` |
 
 Les minuscules sont acceptées et un en-tête « ID imm » collé avec les valeurs est ignoré.
+
+**Code INSEE lu dans le fichier importé.** Quand le fichier chargé (`📂`, .xlsx ou .csv)
+a une colonne INSEE à côté de la colonne ID imm, la commune de chaque ID est prise
+**sur sa ligne**, sans découper l'ID. Cela retrouve les ID dont le code ne correspond
+pas à leur commune réelle, et accepte un ID de format inconnu dès que son INSEE est fourni.
+
+- **En-têtes reconnus**, sans tenir compte de la casse, des accents, des espaces et des « _ » :
+  - pour l'ID : « ID imm », « id_IMM », « Id immeuble », « ID imm (IPE) »… ;
+  - pour l'INSEE : « INSEE », « Code INSEE », « code_insee », « Insee_Com », « CODGEO »,
+    « Commune »…
+  - L'en-tête peut se trouver sur n'importe quelle feuille, sous quelques lignes de titre.
+- **Plusieurs colonnes candidates** : celle qui donne le plus de codes valides est retenue.
+  Une colonne « Commune » contenant des noms est donc écartée.
+- **Codes INSEE normalisés** : `4112` devient `04112` (zéro perdu par Excel), `2a004`
+  devient `2A004`, et `13001.0` devient `13001`.
+- **Repli** : une ligne sans INSEE garde le code tiré de son ID.
+- **Écarts** : si l'INSEE du fichier diffère de celui de l'ID, le journal le signale
+  (« code INSEE lu dans le fichier pour N ID imm, dont M différent(s) de celui de l'ID »).
+- **Saisie** : les valeurs apparaissent sous la forme `ID <tab> INSEE`. On peut aussi coller
+  directement deux colonnes d'Excel. Elles sont mémorisées telles quelles et retrouvées
+  au lancement.
 Un ID imm mal formé (`ID-58`, `IMB/0411/X/1`, `IMB/04112`) n'est pas ignoré en silence :
 il est signalé à la saisie et listé dans `📝 ID non audités (.txt)` (« format non
 reconnu »). Un ID imm absent du fichier de sa commune est signalé, car il peut se trouver
@@ -784,7 +805,7 @@ audit_validation_finale/
 .venv\Scripts\python -m pytest
 ```
 
-631 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
+665 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
 critères de validité (dates en texte, casse, valeurs acceptées), audit par ligne et par
 ID, rapport HTML (structure, échappement, données de copie par catégorie), exports
 Excel et CSV, import de listes (txt, csv, xlsx), réactivité de l'interface avec de longues listes (liste réelle de 320 codes INSEE), identification par ID imm (ID erreur partagé par plusieurs logements, doublons, lignes sans ID imm, migration de configuration), audit limité à des ID erreur ou ID imm saisis, connexion SharePoint par le navigateur, audit et mise à jour par l'API (faux serveur SharePoint local : versions, verrous, modification concurrente), source SharePoint (formats de lien, WebDAV, bibliothèque synchronisée,

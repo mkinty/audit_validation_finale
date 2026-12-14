@@ -118,6 +118,8 @@ class SaisieIds:
     codes_sans_id: list[str] = field(default_factory=list)         # « 13001 » saisi sans « _n »
     non_reconnus: list[str] = field(default_factory=list)          # ID imm mal formés (« ID-58 »…)
     trouvees: list[CommuneDetectee] = field(default_factory=list)
+    insee_fourni: dict[str, str] = field(default_factory=dict)     # ID imm → INSEE de la colonne du fichier
+    ecarts_insee: dict[str, str] = field(default_factory=dict)     # … quand il diffère de celui de l'ID
 
     @property
     def nb_ids(self) -> int:
@@ -126,6 +128,11 @@ class SaisieIds:
     @property
     def ids(self) -> list[str]:
         return [i for v in self.groupes.values() for i in v]
+
+    @property
+    def lignes(self) -> list[str]:
+        """ID retenus, à mémoriser : « ID<tab>INSEE » quand l'INSEE a été fourni."""
+        return [f"{i}\t{self.insee_fourni[i]}" if i in self.insee_fourni else i for i in self.ids]
 
 
 # ID imm, deux formes (code INSEE à 5 caractères, Corse 2A/2B comprise) :
@@ -165,13 +172,38 @@ def ids_imm_non_reconnus(texte: str) -> list[str]:
                               if any(ch.isdigit() for ch in t) and t.startswith(("ID", "IMB"))))
 
 
-def grouper_ids_imm(ids: Iterable[str]) -> dict[str, list[str]]:
+def grouper_ids_imm(ids: Iterable[str], insee: dict[str, str] | None = None) -> dict[str, list[str]]:
+    """ID imm par commune : le code INSEE **fourni** (``insee``, colonne du fichier importé)
+    d'abord, sinon celui déduit de l'ID ; un ID sans l'un ni l'autre est écarté."""
+    insee = insee or {}
     groupes: dict[str, list[str]] = {}
     for i in ids:
-        insee = insee_de_id_imm(i)
-        if insee and i not in groupes.setdefault(insee, []):
-            groupes[insee].append(i)
-    return groupes
+        code = insee.get(i) or insee_de_id_imm(i)
+        if code and i not in groupes.setdefault(code, []):
+            groupes[code].append(i)
+    return {c: v for c, v in groupes.items() if v}
+
+
+def ids_imm_avec_insee(texte: str) -> tuple[dict[str, str], str]:
+    """Sépare d'une saisie les lignes « ID imm + code INSEE » (deux valeurs : celles d'un
+    fichier importé avec sa colonne INSEE, ou copiées de deux colonnes d'Excel).
+
+    Retourne ``({ID imm: INSEE}, reste du texte)`` : le reste est lu comme avant (code
+    INSEE déduit de l'ID). Avec son INSEE, un ID est accepté quel que soit son format.
+    """
+    from .import_liste import normaliser_insee
+
+    explicites: dict[str, str] = {}
+    reste: list[str] = []
+    for ligne in (texte or "").splitlines():
+        morceaux = [m for m in _SEPARATEURS.split(ligne.strip()) if m]
+        if len(morceaux) == 2:
+            identifiant, code = morceaux[0].upper(), normaliser_insee(morceaux[1])
+            if code and not normaliser_insee(identifiant) and any(ch.isdigit() for ch in identifiant):
+                explicites.setdefault(identifiant, code)
+                continue
+        reste.append(ligne)
+    return explicites, "\n".join(reste)
 
 
 def verifier_ids(racine: str, texte: str, existe: Callable[[str], bool] = os.path.isdir,
@@ -183,9 +215,15 @@ def verifier_ids(racine: str, texte: str, existe: Callable[[str], bool] = os.pat
     désigne la commune, donc le dossier ``<racine>/Dep<XX>/<insee>``. Les codes
     INSEE saisis seuls sont remontés à part : sans numéro, aucune ligne à auditer.
     """
-    if type_ids == "id_imm":     # ID imm : commune après « ID- » ou entre « IMB/ » et le « / » suivant
-        saisie = SaisieIds(non_reconnus=ids_imm_non_reconnus(texte or ""))
-        groupes = grouper_ids_imm(extraire_ids_imm(texte or ""))
+    if type_ids == "id_imm":
+        # Commune : le code INSEE fourni avec l'ID (colonne INSEE du fichier importé), sinon
+        # celui de l'ID (après « ID- », ou entre « IMB/ » et le « / » suivant).
+        explicites, reste = ids_imm_avec_insee(texte or "")
+        saisie = SaisieIds(non_reconnus=[i for i in ids_imm_non_reconnus(reste) if i not in explicites])
+        saisie.insee_fourni = explicites
+        saisie.ecarts_insee = {i: c for i, c in explicites.items() if insee_de_id_imm(i) not in ("", c)}
+        ordre = list(explicites) + [i for i in extraire_ids_imm(reste) if i not in explicites]
+        groupes = grouper_ids_imm(ordre, explicites)
     else:
         # Un ID imm collé par erreur (IMB/04112/X/1) n'est pas un « code INSEE sans numéro ».
         saisie = SaisieIds(codes_sans_id=codes_sans_id(_MOTIF_ID_IMM.sub(" ", (texte or "").upper())))

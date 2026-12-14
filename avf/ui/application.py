@@ -629,7 +629,8 @@ class Application(tk.Tk):
             self, f"Auditer seulement des {nom}",
             (f"Collez les {nom} à auditer (séparés par des virgules, espaces ou retours à la ligne), "
              f"ou chargez un fichier (colonne « {nom} »). "
-             + ("La commune est donnée par le code INSEE : les 5 caractères après « ID- » "
+             + ("La commune est donnée par la colonne INSEE du fichier chargé (ou « ID imm  INSEE » "
+                "sur une ligne) ; à défaut, par le code INSEE de l'ID : les 5 caractères après « ID- » "
                 "(ID-58006000005V → 58006), ou entre le 1er et le 2e « / » (IMB/04112/X/04L6 → 04112) ; "
                 if par_imm else "La commune est déduite du code INSEE en préfixe ; ")
              + "seules les lignes de ces ID sont contrôlées, puis mises à jour."),
@@ -671,13 +672,19 @@ class Application(tk.Tk):
                 return
             self.ids_cibles = saisie.groupes
             self.type_cibles = type_ids
-            self.params.ids_cibles = saisie.ids
+            self.params.ids_cibles = saisie.lignes if par_imm else saisie.ids
             self.params.type_ids = type_ids
             self._remplir_communes(saisie.trouvees, selection=list(saisie.groupes))
             self._maj_perimetre()
             self.journaliser(f"{'🆔' if par_imm else '🎯'} {saisie.nb_ids} {nom} saisi(s) sur "
                              f"{len(saisie.groupes)} commune(s) — seules leurs lignes seront auditées",
                              Couleurs.INFO)
+            if saisie.insee_fourni:
+                self.journaliser(f"   · code INSEE lu dans le fichier pour {len(saisie.insee_fourni)} {nom}"
+                                 + (f", dont {len(saisie.ecarts_insee)} différent(s) de celui de l'ID "
+                                    f"(ex. {next(iter(saisie.ecarts_insee))} → "
+                                    f"{next(iter(saisie.ecarts_insee.values()))})" if saisie.ecarts_insee else ""),
+                                 Couleurs.TEXTE_SECONDAIRE)
 
         self._en_fond(f"🔎 Vérification des {nom} saisis…",
                       lambda: detection.verifier_ids(racine, texte, existe, type_ids), fin)
@@ -787,8 +794,13 @@ class Application(tk.Tk):
         ids_cibles, communes = list(self.params.ids_cibles), list(self.params.communes)
         if ids_cibles:                             # audit restreint à des ID erreur
             type_ids = self.params.type_ids
-            groupes = (detection.grouper_ids_imm(ids_cibles) if type_ids == PAR_ID_IMM
-                       else grouper_par_commune(ids_cibles))
+            if type_ids == PAR_ID_IMM:      # « ID<tab>INSEE » : INSEE lu dans le fichier importé
+                explicites, reste = detection.ids_imm_avec_insee("\n".join(ids_cibles))
+                groupes = detection.grouper_ids_imm(
+                    list(explicites) + [i for i in detection.extraire_ids_imm(reste) if i not in explicites],
+                    explicites)
+            else:
+                groupes = grouper_par_commune(ids_cibles)
 
             def fin_ids(verif) -> None:
                 self.ids_cibles = {c.code: groupes[c.code] for c in verif.trouvees}

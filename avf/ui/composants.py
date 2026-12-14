@@ -269,11 +269,13 @@ class DialogueSaisie(_Modal):
     def charger_fichier(self, chemin: str) -> bool:
         """Remplace la saisie par les valeurs du fichier (colonne reconnue, sinon tout le fichier)."""
         from tkinter import messagebox
-        from ..services.import_liste import ImportImpossible, lire_liste
+        from ..services.import_liste import COLONNES_ID_IMM, ImportImpossible, lire_ids_imm, lire_liste
         try:
             self.configure(cursor="watch")
             self.update_idletasks()
-            liste = lire_liste(chemin, self.colonnes_fichier or ())
+            # ID imm : le code INSEE de chaque ligne est repris de la colonne INSEE du fichier
+            liste = (lire_ids_imm(chemin) if tuple(self.colonnes_fichier or ()) == COLONNES_ID_IMM
+                     else lire_liste(chemin, self.colonnes_fichier or ()))
         except ImportImpossible as exc:
             messagebox.showerror("Import", str(exc), parent=self)
             return False
