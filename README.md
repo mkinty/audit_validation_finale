@@ -415,6 +415,38 @@ SharePoint).
 
 Lancez-le avant puis après une mise à jour pour comparer les valeurs.
 
+## Exporter les PPT des ID saisis (un PPT par département)
+
+`📦 Exporter les N PPT` (étape 3) concatène les PPT d'analyse des ID saisis avec
+`🎯 ID erreur…` (ou `🆔 ID imm…` : l'ID erreur est alors lu dans le fichier audit). On choisit un
+dossier de destination, et un fichier est créé **par département** :
+
+```
+<dossier choisi>/Dep04/cas_analyse_04.pptx   ← les PPT de tous les ID erreur du 04, bout à bout
+<dossier choisi>/Dep13/cas_analyse_13.pptx
+```
+
+- **PPT d'un ID erreur** : `cas_analyse_<ID erreur>.pptx`, cherché dans
+  `<racine>/Dep<XX>/<INSEE>/Analyse`, puis dans les autres sous-dossiers de la commune.
+  Celui de « Analyse », puis le nom exact, est préféré. S'il reste plusieurs PPT à égalité,
+  aucun n'est pris et l'ID est signalé comme ambigu.
+- **Ordre** : par commune, puis par numéro d'ID (`04112_2` avant `04112_10`). Chaque ID erreur
+  forme une **section** du PPT, à son nom, ce qui permet de s'y retrouver dans PowerPoint.
+- **Fidélité** : la concaténation se fait sans PowerPoint, directement dans le fichier.
+  - Les diapositives gardent leur disposition, leurs images, leurs liens et leurs notes.
+  - Le modèle commun n'est stocké qu'une fois, ainsi que les images identiques : 1 000 PPT
+    de 2 Mo donnent un fichier d'environ 11 Mo.
+  - Un PPT d'un autre modèle apporte son propre masque.
+  - Les commentaires ne sont pas repris.
+- **Lecture seule** : les PPT d'origine (local ou SharePoint) ne sont jamais modifiés.
+- **Rapidité** : les dossiers des communes sont listés en parallèle, et jusqu'à 4
+  départements sont traités en même temps. Dans chaque département, 8 PPT sont lus à la
+  fois (4 par l'API SharePoint). Mesuré : 1 000 PPT réels en 1,8 s, en local.
+- Les fichiers d'un export précédent sont remplacés, **après confirmation**. Un département
+  sans aucun PPT trouvé ne crée pas de dossier.
+- Le journal liste les ID sans PPT exporté, regroupés par raison : PPT absent, ambigu,
+  illisible, ou téléchargement interdit par l'organisation.
+
 ## Identifiant des lignes : l'ID imm
 
 Un **ID erreur** peut couvrir plusieurs logements, donc plusieurs lignes : dans les fichiers
@@ -783,6 +815,8 @@ audit_validation_finale/
 │   │   ├── audit.py             #     orchestration (threads) → RapportAudit
 │   │   ├── mise_a_jour.py       #     pont vers le moteur sna (règles, date du jour, session Excel)
 │   │   ├── ppt.py               #     PPT *_<ID erreur>.pptx : règles PPT, local ou API SharePoint
+│   │   ├── export_ppt.py        #     export des PPT des ID saisis : Dep<XX>/cas_analyse_<XX>.pptx
+│   │   ├── fusion_pptx.py       #     concaténation de .pptx (modèle, images, notes, sections)
 │   │   ├── lignes_excel.py      #     lignes complètes des ID (export CSV, variables des PPT)
 │   │   └── export.py            #     écriture HTML / XLSX / CSV, ouverture
 │   ├── views/                   #   rendu
@@ -805,7 +839,7 @@ audit_validation_finale/
 .venv\Scripts\python -m pytest
 ```
 
-665 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
+683 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
 critères de validité (dates en texte, casse, valeurs acceptées), audit par ligne et par
 ID, rapport HTML (structure, échappement, données de copie par catégorie), exports
 Excel et CSV, import de listes (txt, csv, xlsx), réactivité de l'interface avec de longues listes (liste réelle de 320 codes INSEE), identification par ID imm (ID erreur partagé par plusieurs logements, doublons, lignes sans ID imm, migration de configuration), audit limité à des ID erreur ou ID imm saisis, connexion SharePoint par le navigateur, audit et mise à jour par l'API (faux serveur SharePoint local : versions, verrous, modification concurrente), source SharePoint (formats de lien, WebDAV, bibliothèque synchronisée,

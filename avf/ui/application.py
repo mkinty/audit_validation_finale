@@ -55,6 +55,7 @@ from ..services.mise_a_jour import (
 )
 from ..services.lignes_excel import bilan_lignes, generer_csv_lignes, lire_communes
 from ..services.ppt import mettre_a_jour_ppts
+from ..services import export_ppt
 from ..views import ids_ignores as ign
 from ..views import presentation as p
 from .composants import (
@@ -262,6 +263,8 @@ class Application(tk.Tk):
         self.btn_export_txt.pack(side="left")
         self.btn_export_lignes = bouton(ligne, "🧾 Lignes Excel (CSV)", self._exporter_lignes)
         self.btn_export_lignes.pack(side="left", padx=6)
+        self.btn_export_ppt = bouton(ligne, "📦 Exporter les PPT", self._exporter_ppts)
+        self.btn_export_ppt.pack(side="left")
         bouton(ligne, "⚙️ Colonnes auditées", self._configurer_colonnes, "discret").pack(side="right")
         self.lbl_bilan = tk.Label(c, text="", bg=Couleurs.FOND_CARTE, fg=Couleurs.TEXTE_SECONDAIRE,
                                   font=Polices.LABEL, justify="left", anchor="w")
@@ -1425,6 +1428,67 @@ class Application(tk.Tk):
 
         threading.Thread(target=travail, daemon=True).start()
 
+    def _exporter_ppts(self, dossier: str | None = None, ouvrir: bool | None = None) -> None:
+        """PPT « cas_analyse_<ID erreur> » des ID saisis, concaténés : un fichier par département
+        (``<dossier>/Dep<XX>/cas_analyse_<XX>.pptx``). Les PPT d'origine ne sont que lus."""
+        if self.occupe or not self._verifier_racine():
+            return
+        groupes = {c: ids for c, ids in (self._ids_pour(self._communes_choisies()) or {}).items() if ids}
+        if not groupes:
+            messagebox.showinfo("Export des PPT", "Renseignez d'abord les ID erreur dont exporter les PPT "
+                                "(bouton « 🎯 ID erreur… »).", parent=self)
+            return
+        if dossier is None:
+            dossier = filedialog.askdirectory(parent=self, title="Dossier où créer les dossiers Dep<XX> des PPT",
+                                              initialdir=self.params.dossier_export or None, mustexist=True)
+        if not dossier:
+            return
+        existants = export_ppt.fichiers_existants(dossier, list(groupes))
+        if existants and not messagebox.askyesno(
+                "Export des PPT", f"{len(existants)} PPT d'export existe(nt) déjà et sera(ont) remplacé(s) :\n\n"
+                + _apercu([os.path.relpath(e, dossier) for e in existants], 10) + "\n\nContinuer ?", parent=self):
+            return
+        self.params.dossier_export = dossier
+        self._sauver()
+        source, params, type_ids, nom = self._source(), self.params, self.type_cibles, self._nom_ids()
+        nb_ids = sum(len(v) for v in groupes.values())
+        departements = sorted({export_ppt.departement_de(c) for c in groupes})
+        self._en_fond(
+            f"📦 Export des PPT de {p.nombre(nb_ids)} {nom} ({len(groupes)} commune(s), "
+            f"{len(departements)} département(s)) vers {dossier}…",
+            lambda: export_ppt.exporter_ppts(
+                groupes, source, dossier, type_ids, params.colonnes, params.regles.ligne_entete,
+                paralleles=params.paralleles, on_progression=self._progresser,
+                on_etape=lambda m: self.journaliser(f"   {m}", Couleurs.SUCCES), doit_arreter=self._arret.is_set),
+            lambda bilan: self._fin_export_ppts(bilan, nom, ouvrir))
+
+    def _fin_export_ppts(self, bilan, nom: str, ouvrir: bool | None) -> None:
+        for d in bilan.departements:
+            if d.erreur:
+                self.journaliser(f"   ❌ {export_ppt.nom_dossier(d.departement)} : {d.erreur}", Couleurs.ERREUR)
+        raisons = bilan.par_raison()
+        for raison, ids in raisons.items():
+            self.journaliser(f"   ⚠ {len(ids)} {nom} : {raison} — {_apercu(ids, 10)}", Couleurs.AVERTISSEMENT)
+        self._signaler_telechargement_interdit(list(raisons))
+        fichiers = bilan.fichiers
+        self.journaliser(f"📦 {p.nombre(bilan.nb_ppt)} PPT exporté(s) dans {len(fichiers)} fichier(s)"
+                         + (f", {p.nombre(len(bilan.echecs))} {nom} sans PPT exporté" if bilan.echecs else "")
+                         + f" ({bilan.duree:.1f} s) : {bilan.dossier}",
+                         Couleurs.AVERTISSEMENT if bilan.echecs else Couleurs.SUCCES)
+        if not fichiers:
+            messagebox.showwarning("Export des PPT", "Aucun PPT exporté.\n\n"
+                                   + "\n".join(f"• {r} ({len(i)})" for r, i in list(raisons.items())[:6]),
+                                   parent=self)
+            return
+        detail = "\n".join(f"• {export_ppt.nom_dossier(d.departement)}/{export_ppt.nom_fichier(d.departement)} : "
+                           f"{len(d.ids)} PPT" for d in bilan.departements if not d.erreur)
+        manque = (f"\n\n⚠ {p.nombre(len(bilan.echecs))} {nom} sans PPT exporté (détail dans le journal)."
+                  if bilan.echecs else "")
+        veut = ouvrir if ouvrir is not None else messagebox.askyesno(
+            "Export des PPT terminé", f"{detail}{manque}\n\nOuvrir le dossier ?", parent=self)
+        if veut:
+            ouvrir_fichier(bilan.dossier)
+
     def _signaler_telechargement_interdit(self, messages) -> bool:
         """Accès conditionnel de l'organisation : une explication claire, une seule fois."""
         if not any(TELECHARGEMENT_INTERDIT in (m or "") for m in messages):
@@ -1558,6 +1622,9 @@ class Application(tk.Tk):
                                 text=f"🛠️  Mettre à jour les {p.nombre(nb_saisis)} {self._nom_ids()} saisis"
                                 if nb_saisis else "🛠️  Mettre à jour les ID saisis")
         self.btn_export_lignes.config(state=etat(racine_ok and nb_saisis > 0))
+        self.btn_export_ppt.config(state=etat(racine_ok and nb_saisis > 0),
+                                   text=f"📦 Exporter les {p.nombre(nb_saisis)} PPT" if nb_saisis
+                                   else "📦 Exporter les PPT")
         self.case_ppt.config(state=etat(True))
         self.btn_regles_ppt.config(state=etat(True))
         self._maj_resume_ppt(nb_saisis)
