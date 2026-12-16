@@ -1459,7 +1459,8 @@ class Application(tk.Tk):
             lambda: export_ppt.exporter_ppts(
                 groupes, source, dossier, type_ids, params.colonnes, params.regles.ligne_entete,
                 paralleles=params.paralleles, on_progression=self._progresser,
-                on_etape=lambda m: self.journaliser(f"   {m}", Couleurs.SUCCES), doit_arreter=self._arret.is_set),
+                on_etape=lambda m: self.journaliser(f"   {m}", Couleurs.SUCCES), doit_arreter=self._arret.is_set,
+                racine_sharepoint=(source.lien if source is not None and source.lien else params.lien_sharepoint)),
             lambda bilan: self._fin_export_ppts(bilan, nom, ouvrir))
 
     def _fin_export_ppts(self, bilan, nom: str, ouvrir: bool | None) -> None:
@@ -1469,6 +1470,8 @@ class Application(tk.Tk):
         raisons = bilan.par_raison()
         for raison, ids in raisons.items():
             self.journaliser(f"   ⚠ {len(ids)} {nom} : {raison} — {_apercu(ids, 10)}", Couleurs.AVERTISSEMENT)
+        for remarque, ids in bilan.remarques.items():
+            self.journaliser(f"   ℹ {len(ids)} PPT : {remarque} — {_apercu(ids, 10)}", Couleurs.TEXTE_SECONDAIRE)
         self._signaler_telechargement_interdit(list(raisons))
         fichiers = bilan.fichiers
         self.journaliser(f"📦 {p.nombre(bilan.nb_ppt)} PPT exporté(s) dans {len(fichiers)} fichier(s)"

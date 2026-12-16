@@ -117,6 +117,7 @@ class _Paquet:
     """Lecture d'un .pptx source (parties lues à la demande)."""
 
     def __init__(self, contenu: bytes):
+        self.remplacements: dict[str, bytes] = {}
         try:
             self.zip = zipfile.ZipFile(io.BytesIO(contenu))
             self.noms = set(self.zip.namelist())
@@ -130,7 +131,14 @@ class _Paquet:
         if self.presentation not in self.noms:
             raise PptIllisible("présentation principale absente du fichier")
 
+    def remplacer(self, parties: dict[str, bytes]) -> None:
+        """Parties modifiées (ou ajoutées) avant la copie, sans réécrire le .pptx."""
+        self.remplacements.update(parties)
+        self.noms |= set(parties)
+
     def lire(self, partie: str) -> bytes | None:
+        if partie in self.remplacements:
+            return self.remplacements[partie]
         return self.zip.read(partie) if partie in self.noms else None
 
     def relations(self, partie: str) -> list[_Relation]:
@@ -180,9 +188,15 @@ class FusionPptx:
     def nb_diapos(self) -> int:
         return len(_SLD_ID.findall(self._xml_pres))
 
-    def ajouter(self, contenu: bytes, libelle: str = "") -> int:
-        """Ajoute toutes les diapositives de ``contenu`` (un .pptx) ; retourne leur nombre."""
+    def ajouter(self, contenu: bytes, libelle: str = "", modifier=None) -> int:
+        """Ajoute toutes les diapositives de ``contenu`` (un .pptx) ; retourne leur nombre.
+
+        ``modifier(paquet) → {partie: contenu}`` (facultatif) remplace des parties du PPT au
+        passage (encart ajouté à une diapositive…) : le PPT d'origine n'est pas réécrit.
+        """
         paquet = _Paquet(contenu)
+        if modifier is not None:
+            paquet.remplacer(modifier(paquet) or {})
         if not self.parties:
             nb = self._initialiser(paquet, contenu)
         else:
@@ -220,7 +234,7 @@ class FusionPptx:
 
     # ── Base ──────────────────────────────────────────────────────
     def _initialiser(self, paquet: _Paquet, contenu: bytes) -> int:
-        self.parties = {n: paquet.zip.read(n) for n in paquet.zip.namelist()
+        self.parties = {n: paquet.lire(n) for n in paquet.noms
                         if n != "[Content_Types].xml" and not n.endswith("/")}
         self.defauts = dict(paquet.defauts)
         self.surcharges = dict(paquet.surcharges)

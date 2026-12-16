@@ -20,16 +20,20 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import os
+import re
 import tempfile
 import threading
 import time
 import zipfile
+from urllib.parse import quote, unquote, urlsplit
 
 from ..models.audit import PAR_ID_IMM
 from ..models.colonnes import ColonnesAudit
 from ..models.source import SourceAudit
+from .encart_pptx import Encart, parties_encart
 from .fusion_pptx import FusionPptx, PptIllisible
-from .lignes_excel import cle_id, lire_communes
+from .import_liste import normaliser_entete
+from .lignes_excel import LignesCommune, cle_id, lire_communes
 from .ppt import _PptsApi, _PptsLocaux, _acces_ppts, id_erreur_du_nom
 
 PREFIXE_PPT = "cas_analyse_"
@@ -39,6 +43,20 @@ DOSSIER_ANALYSE = "analyse"
 LECTURES_PARALLELES = 8
 LECTURES_PARALLELES_API = 4
 DEPARTEMENTS_PARALLELES = 4
+
+# Encart ajouté à chaque PPT : valeurs de ces colonnes du fichier audit (« Remarque: … »).
+# (libellé par défaut, en-tête normalisé, correspondance par début d'en-tête)
+COLONNES_ENCART = (
+    ("Remarque", "remarque", False),
+    ("Analyse nombre de Logement", "analysenombredelogement", False),
+    ("Analyse log cible (si IPE OK, SNA OK, mettre vide)", "analyselogcible", True),
+)
+COLONNE_LIEN_PPT = "lienversleppt"                 # « Lien vers le .ppt »
+TEXTE_LIEN_PPT = "lien sharepoint ppt"
+TEXTE_LIEN_AUDIT = "lien sharepoint vers {audit}"
+# Dossier audit_SNA sur SharePoint, si ni la source ni la colonne « Lien vers le .ppt » ne le donnent.
+RACINE_SHAREPOINT_DEFAUT = ("https://globaltelko.sharepoint.com/sites/SwapAdresse/Documents partages/"
+                            "Etude Cible/audit_SNA")
 ARRET = "PPT non exporté — arrêt demandé"
 
 
@@ -85,7 +103,11 @@ class BilanExportPpt:
     dossier: str
     departements: list[DepartementExporte] = field(default_factory=list)
     echecs: dict[str, str] = field(default_factory=dict)      # ID saisi → raison
+    remarques: dict[str, list[str]] = field(default_factory=dict)   # remarque → ID erreur (PPT exportés)
     duree: float = 0.0
+
+    def remarquer(self, remarque: str, id_erreur: str) -> None:
+        self.remarques.setdefault(remarque, []).append(id_erreur)
 
     @property
     def nb_ppt(self) -> int:
@@ -141,29 +163,122 @@ def choisir_ppt(id_erreur: str, candidats: Sequence[str]) -> tuple[str | None, s
     return None, f"plusieurs PPT portent l'ID erreur {id_erreur} ({noms}) : aucun exporté — gardez-en un seul"
 
 
-def _ids_erreur(groupes, source, colonnes, type_ids, ligne_entete, paralleles, doit_arreter, echecs):
+def _par_id_erreur(groupes, lignes: Mapping[str, LignesCommune], type_ids: str, echecs) -> dict:
     """``{commune: {ID erreur: [ID saisis]}}`` ; pour des ID imm, l'ID erreur vient du fichier audit."""
     resultat: dict[str, dict[str, list[str]]] = {}
-    if type_ids != PAR_ID_IMM:
-        for commune, ids in groupes.items():
+    for commune, ids in groupes.items():
+        if type_ids != PAR_ID_IMM:
             for i in ids:
                 resultat.setdefault(commune, {}).setdefault(cle_id(i), []).append(i)
-        return resultat
-    for lignes in lire_communes(groupes, source, colonnes, type_ids, ligne_entete,
-                                paralleles=paralleles, doit_arreter=doit_arreter):
-        for identifiant in groupes[lignes.commune]:
-            if lignes.erreur:
-                echecs[identifiant] = f"PPT non exporté — {lignes.erreur}"
+            continue
+        siennes_commune = lignes.get(commune)
+        for identifiant in ids:
+            if siennes_commune is None or siennes_commune.erreur:
+                echecs[identifiant] = f"PPT non exporté — {siennes_commune.erreur if siennes_commune else 'fichier audit non lu'}"
                 continue
-            siennes = lignes.lignes_de(identifiant)
+            siennes = siennes_commune.lignes_de(identifiant)
             erreurs = list(dict.fromkeys(cle_id(l.id_erreur) for l in siennes if l.id_erreur))
             if not siennes:
                 echecs[identifiant] = "PPT non exporté — ID imm absent du fichier audit"
             elif not erreurs:
                 echecs[identifiant] = "PPT non exporté — ligne sans ID erreur (le PPT est nommé par l'ID erreur)"
             for e in erreurs:
-                resultat.setdefault(lignes.commune, {}).setdefault(e, []).append(identifiant)
+                resultat.setdefault(commune, {}).setdefault(e, []).append(identifiant)
     return resultat
+
+
+# ── Encart : valeurs du fichier audit et liens SharePoint ─────────
+def _chemin_sharepoint(url: str) -> tuple[str, str]:
+    """``(hôte, chemin décodé du dossier ou fichier)`` d'une adresse SharePoint, quelle que soit sa forme :
+
+    - lien direct : ``https://h/sites/S/Documents partages/Etude Cible/audit_SNA`` ;
+    - lien d'ouverture : ``https://h/:p:/r/sites/S/…/cas_analyse_1_2.pptx?web=1`` (préfixe retiré) ;
+    - vue de bibliothèque : ``https://h/sites/S/Documents partages/Forms/AllItems.aspx?id=%2Fsites%2F…``
+      (le dossier est dans le paramètre ``id``, ou ``RootFolder``, pas dans le chemin de la page).
+    """
+    morceaux = urlsplit(url.strip())
+    parametres = {k.lower(): v for k, v in re.findall(r"([^&=?]+)=([^&]*)", morceaux.query)}
+    dossier = parametres.get("id") or parametres.get("rootfolder")
+    if dossier:
+        chemin = unquote(dossier)
+    else:
+        chemin = unquote(morceaux.path)
+        chemin = re.sub(r"^/:[a-z]:/[a-z]", "", chemin, flags=re.I)
+        chemin = re.sub(r"/Forms/[^/]+\.aspx$|/[^/]+\.aspx$", "", chemin, flags=re.I)    # page d'une vue
+    return morceaux.netloc, chemin.rstrip("/")
+
+
+def url_sharepoint(racine: str, relatif: str, type_fichier: str = "p") -> str:
+    """Lien d'ouverture SharePoint d'un fichier, sur le modèle des liens de l'équipe (les
+    fichiers audit .xlsx compris : préfixe ``:p:``) :
+    ``https://<hôte>/:p:/r/<chemin du dossier audit_SNA>/<relatif>?web=1``."""
+    hote, chemin = _chemin_sharepoint(racine)
+    complet = f"{chemin}/{relatif.replace(chr(92), '/').strip('/')}"
+    return f"https://{hote}/:{type_fichier}:/r{quote(complet, safe='/')}?web=1"
+
+
+def racine_depuis_lien(lien: str, departement: str) -> str:
+    """Dossier audit_SNA tiré d'un lien de fichier (``…/audit_SNA/Dep94/94078/…`` → ``…/audit_SNA``)."""
+    hote, chemin = _chemin_sharepoint(lien)
+    m = re.search(rf"/Dep{re.escape(departement)}/", chemin + "/", re.I)
+    return f"https://{hote}{chemin[:m.start()]}" if hote and m else ""
+
+
+def _colonne(entetes: Sequence[str], cle: str, debut: bool) -> str | None:
+    for entete in entetes:
+        normalise = normaliser_entete(entete)
+        if normalise == cle or (debut and normalise.startswith(cle)):
+            return entete
+    return None
+
+
+def _valeur(lignes_id, entete: str | None) -> str:
+    if entete is None:
+        return ""
+    return " / ".join(dict.fromkeys(str(l.valeurs.get(entete, "")).strip() for l in lignes_id
+                                    if str(l.valeurs.get(entete, "")).strip()))
+
+
+def encart_pour(id_erreur: str, commune: str, lignes: LignesCommune | None, relatif_ppt: str,
+                racine_sharepoint: str = "") -> tuple[Encart, list[str]]:
+    """Encart d'un PPT (valeurs des colonnes, lien du PPT, lien du fichier audit) et remarques."""
+    remarques: list[str] = []
+    entetes = lignes.entetes if lignes is not None and not lignes.erreur else []
+    siennes = lignes.lignes_de_l_id_erreur(id_erreur) if entetes else []
+    if lignes is None or lignes.erreur:
+        remarques.append(f"fichier audit illisible ({lignes.erreur if lignes else 'non lu'}) : "
+                         "PPT exporté sans les valeurs de l'audit")
+    elif not siennes:
+        remarques.append("ID erreur absent du fichier audit : valeurs de l'encart vides")
+    valeurs = []
+    for defaut, cle, debut in COLONNES_ENCART:
+        entete = _colonne(entetes, cle, debut)
+        valeurs.append(((entete or defaut).strip(), _valeur(siennes, entete)))
+    departement = departement_de(commune)
+    # Lien du PPT : celui de la colonne « Lien vers le .ppt » s'il désigne bien le PPT de cet ID
+    # (une cellule copiée d'une autre ligne garde le lien de l'autre ID : écarté).
+    attendu = f"{PREFIXE_PPT}{id_erreur}.pptx".lower()
+    liens_colonne = [v for v in _valeur(siennes, _colonne(entetes, COLONNE_LIEN_PPT, True)).split(" / ")
+                     if v.lower().startswith("http")]
+    lien_ppt = next((v for v in liens_colonne if unquote(urlsplit(v).path).lower().endswith("/" + attendu)), "")
+    # Dossier audit_SNA : tiré du lien du PPT (données de l'équipe), sinon de la connexion / config.
+    racine = next((r for r in (racine_depuis_lien(v, departement) for v in liens_colonne) if r), "") \
+        or (racine_sharepoint if _chemin_sharepoint(racine_sharepoint)[0] else "") or RACINE_SHAREPOINT_DEFAUT
+    if not lien_ppt:
+        relatif = relatif_ppt.replace("\\", "/").strip("/")
+        if not re.match(rf"Dep{re.escape(departement)}/{re.escape(commune)}/", relatif, re.I):
+            relatif = f"{nom_dossier(departement)}/{commune.upper()}/analyse/{PREFIXE_PPT}{id_erreur}.pptx"
+        lien_ppt = url_sharepoint(racine, relatif, "p")
+        remarques.append(("lien de la colonne « Lien vers le .ppt » pour un autre PPT" if liens_colonne
+                          else "lien absent de la colonne « Lien vers le .ppt »") + " : lien du PPT reconstruit")
+    nom_audit = os.path.basename(unquote(urlsplit(lignes.chemin).path) if lignes is not None and
+                                 lignes.chemin.lower().startswith("http") else (lignes.chemin if lignes else ""))
+    if not nom_audit.lower().endswith((".xlsx", ".xlsm")):
+        nom_audit = f"audit_{commune.upper()}.xlsx"
+    lien_audit = url_sharepoint(racine, f"{nom_dossier(departement)}/{commune.upper()}/{nom_audit}", "p")
+    liens = [(TEXTE_LIEN_PPT, lien_ppt),
+             (TEXTE_LIEN_AUDIT.format(audit=os.path.splitext(nom_audit)[0]), lien_audit)]
+    return Encart(valeurs, liens), remarques
 
 
 # ── Export ────────────────────────────────────────────────────────
@@ -179,6 +294,9 @@ def exporter_ppts(
     on_etape: Callable[[str], None] | None = None,
     doit_arreter: Callable[[], bool] | None = None,
     acces_ppts=None,
+    racine_sharepoint: str = "",
+    encart: bool = True,
+    acces_audit=None,
 ) -> BilanExportPpt:
     """Concatène les PPT des ID de ``groupes`` (``{commune: [ID]}``), un fichier par département.
 
@@ -187,6 +305,12 @@ def exporter_ppts(
     ``LECTURES_PARALLELES`` à la fois (4 par l'API) puis ajoutés dans l'ordre. Seuls
     quelques PPT sources sont en mémoire à la fois (des milliers de PPT de 2 Mo passent).
     Un département sans aucun PPT trouvé ne crée ni dossier ni fichier.
+
+    ``encart`` : sur la 1re diapositive de chaque PPT, les colonnes « Remarque », « Analyse
+    nombre de Logement » et « Analyse log cible… » de l'ID erreur (fichier audit, lu en même
+    temps que les dossiers sont listés), le lien SharePoint du PPT (colonne « Lien vers le
+    .ppt », sinon reconstruit) et celui du fichier audit. ``racine_sharepoint`` : adresse du
+    dossier audit_SNA sur SharePoint (sinon tirée des liens du fichier, ou celle par défaut).
     """
     depart = time.perf_counter()
     bilan = BilanExportPpt(dossier)
@@ -208,8 +332,31 @@ def exporter_ppts(
             bilan.echecs.update({i: "PPT non exporté — dossier SharePoint non parcourable (accès par adresse) : "
                                     "connectez-vous par le navigateur (« 🔗 Se connecter »)" for i in ids})
         return bilan
-    par_commune = _ids_erreur(groupes, source, colonnes or ColonnesAudit(), type_ids, ligne_entete,
-                              paralleles, doit_arreter, bilan.echecs)
+    # Fichiers audit (ID erreur des ID imm, valeurs de l'encart), lus en parallèle des communes.
+    def lire_audits() -> dict[str, LignesCommune]:
+        return {l.commune: l for l in lire_communes(
+            groupes, source, colonnes or ColonnesAudit(), type_ids, ligne_entete, paralleles=paralleles,
+            doit_arreter=doit_arreter, acces=acces_audit)}
+
+    fond = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ppt_audits")
+    lecture_audits = fond.submit(lire_audits) if (encart or type_ids == PAR_ID_IMM) else None
+    audits: dict[str, LignesCommune] = {}
+
+    verrou_audits = threading.Lock()
+
+    def attendre_audits() -> dict[str, LignesCommune]:
+        with verrou_audits:
+            if lecture_audits is not None and not audits:
+                try:
+                    audits.update(lecture_audits.result())
+                except Exception as exc:  # noqa: BLE001 — l'encart est un plus ; les ID imm échouent
+                    audits.update({c: LignesCommune(c, erreur=f"fichier audit illisible : {exc}") for c in groupes})
+                fond.shutdown(wait=False)
+        return audits
+
+    if type_ids == PAR_ID_IMM:
+        attendre_audits()
+    par_commune = _par_id_erreur(groupes, audits, type_ids, bilan.echecs)
     avancer(len(bilan.echecs), "")
 
     # PPT de chaque ID erreur : dossiers des communes listés en parallèle (réseau, SharePoint)
@@ -224,6 +371,7 @@ def exporter_ppts(
                             thread_name_prefix="ppt_liste") as pool:
         listes = list(pool.map(lister, communes))
     a_exporter: dict[str, list[tuple[str, list[str], str]]] = {}
+    commune_du_ppt: dict[str, str] = {}
     for commune, tous, exc in listes:
         ids = par_commune[commune]
         if exc is not None:
@@ -243,6 +391,7 @@ def exporter_ppts(
                 avancer(len(ids[id_erreur]), commune)
             else:
                 a_exporter.setdefault(departement_de(commune), []).append((id_erreur, ids[id_erreur], chemin))
+                commune_du_ppt[chemin] = commune
 
     def un_departement(departement: str) -> DepartementExporte | None:
         """Lit les PPT du département (``lectures`` à la fois) et les ajoute dans l'ordre."""
@@ -250,6 +399,27 @@ def exporter_ppts(
         resultat = DepartementExporte(departement)
         fusion = FusionPptx()
         echecs: dict[str, str] = {}
+        remarques: list[tuple[str, str]] = []
+
+        def ajouter(contenu: bytes, id_erreur: str, chemin: str) -> None:
+            if not encart:
+                fusion.ajouter(contenu, id_erreur)
+                return
+            commune = commune_du_ppt[chemin]
+            relatif = acces.afficher(chemin) if hasattr(acces, "afficher") else chemin
+            contenu_encart, notes = encart_pour(id_erreur, commune, attendre_audits().get(commune), relatif,
+                                                racine_sharepoint)
+            remarques.extend((n, id_erreur) for n in notes)
+            echec_encart: list[str] = []
+
+            def modifier(paquet):
+                try:
+                    return parties_encart(paquet, contenu_encart)
+                except Exception as exc:  # noqa: BLE001 — le PPT passe quand même, sans encart
+                    echec_encart.append(f"encart non ajouté ({exc})")
+                    return {}
+            fusion.ajouter(contenu, id_erreur, modifier=modifier)
+            remarques.extend((n, id_erreur) for n in echec_encart)
 
         def lire(tache):
             _id_erreur, _saisis, chemin = tache
@@ -265,7 +435,7 @@ def exporter_ppts(
                 for (id_erreur, saisis, chemin), contenu, erreur in pool.map(lire, taches[debut:debut + lectures * 2]):
                     if contenu is not None:
                         try:
-                            fusion.ajouter(contenu, id_erreur)
+                            ajouter(contenu, id_erreur, chemin)
                             resultat.ids.append(id_erreur)
                         except (PptIllisible, zipfile.BadZipFile) as exc:
                             erreur = f"{os.path.basename(chemin)} n'est pas un PPT lisible ({exc})"
@@ -292,6 +462,8 @@ def exporter_ppts(
                          f"{resultat.nb_diapos} diapositive(s)")
         with verrou:
             bilan.echecs.update(echecs)
+            for remarque, id_erreur in remarques:
+                bilan.remarquer(remarque, id_erreur)
         return resultat if resultat.ids else None
 
     # Départements en parallèle, chacun avec ses lectures en parallèle.
@@ -299,6 +471,7 @@ def exporter_ppts(
     with ThreadPoolExecutor(max_workers=max(1, min(DEPARTEMENTS_PARALLELES, len(departements) or 1)),
                             thread_name_prefix="ppt_departements") as pool:
         bilan.departements = [d for d in pool.map(un_departement, departements) if d is not None]
+    fond.shutdown(wait=False)
     bilan.duree = time.perf_counter() - depart
     return bilan
 

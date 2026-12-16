@@ -432,6 +432,31 @@ dossier de destination, et un fichier est créé **par département** :
   aucun n'est pris et l'ID est signalé comme ambigu.
 - **Ordre** : par commune, puis par numéro d'ID (`04112_2` avant `04112_10`). Chaque ID erreur
   forme une **section** du PPT, à son nom, ce qui permet de s'y retrouver dans PowerPoint.
+- **Encart ajouté à chaque PPT** (sur sa 1re diapositive), à partir du fichier
+  `audit_<insee>` de la commune, lu pendant que les dossiers sont parcourus :
+  - les colonnes « Remarque », « Analyse nombre de Logement » et « Analyse log cible (si IPE
+    OK, SNA OK, mettre vide) » de l'ID erreur, sous la forme « nom de la colonne: valeur »
+    (exemple : `Remarque: 1 BAL visible`). Les en-têtes sont reconnus sans tenir compte de la
+    casse, des accents ou des espaces. Si l'ID erreur a plusieurs lignes, leurs valeurs
+    différentes sont jointes par « / » ;
+  - **lien sharepoint ppt** : un clic ouvre le PPT de l'ID erreur sur SharePoint. L'adresse
+    vient de la colonne « Lien vers le .ppt ». Si la colonne est vide, le lien est reconstruit
+    (`…/audit_SNA/Dep<XX>/<insee>/Analyse/cas_analyse_<ID erreur>.pptx?web=1`) et le journal
+    le signale ;
+  - **lien sharepoint vers audit_<insee>** : un clic ouvre le fichier audit sur SharePoint
+    (`https://<hôte>/:p:/r/<…>/audit_SNA/Dep<XX>/<insee>/audit_<insee>.xlsx?web=1`, même
+    préfixe `:p:` que les liens de l'équipe).
+  - Un lien de la colonne « Lien vers le .ppt » qui désigne le PPT d'un **autre** ID (cellule
+    copiée d'une autre ligne) est écarté, et le lien est reconstruit.
+  - Le dossier audit_SNA de SharePoint est d'abord tiré des liens de la colonne « Lien vers
+    le .ppt ». Sinon c'est l'adresse de la connexion, sous toutes ses formes : lien direct,
+    lien de partage `/:f:/r/…`, ou vue de bibliothèque `…/Forms/AllItems.aspx?id=…` (le dossier
+    est alors lu dans `id=`). À défaut, c'est
+    `https://globaltelko.sharepoint.com/sites/SwapAdresse/Documents partages/Etude Cible/audit_SNA`.
+  - **Placement** : dans l'espace libre, sous les textes de gauche et au-dessus de l'image,
+    ou sous l'image s'il n'y a pas la place. La taille du texte (9 à 6 points) est choisie
+    pour que tout tienne. Le PPT d'origine n'est pas modifié : l'encart est ajouté pendant
+    la concaténation.
 - **Fidélité** : la concaténation se fait sans PowerPoint, directement dans le fichier.
   - Les diapositives gardent leur disposition, leurs images, leurs liens et leurs notes.
   - Le modèle commun n'est stocké qu'une fois, ainsi que les images identiques : 1 000 PPT
@@ -441,7 +466,8 @@ dossier de destination, et un fichier est créé **par département** :
 - **Lecture seule** : les PPT d'origine (local ou SharePoint) ne sont jamais modifiés.
 - **Rapidité** : les dossiers des communes sont listés en parallèle, et jusqu'à 4
   départements sont traités en même temps. Dans chaque département, 8 PPT sont lus à la
-  fois (4 par l'API SharePoint). Mesuré : 1 000 PPT réels en 1,8 s, en local.
+  fois (4 par l'API SharePoint). Mesuré en local : 1 000 PPT réels en 1,8 s, et en 3 s avec
+  l'encart (lecture du fichier audit comprise).
 - Les fichiers d'un export précédent sont remplacés, **après confirmation**. Un département
   sans aucun PPT trouvé ne crée pas de dossier.
 - Le journal liste les ID sans PPT exporté, regroupés par raison : PPT absent, ambigu,
@@ -817,6 +843,7 @@ audit_validation_finale/
 │   │   ├── ppt.py               #     PPT *_<ID erreur>.pptx : règles PPT, local ou API SharePoint
 │   │   ├── export_ppt.py        #     export des PPT des ID saisis : Dep<XX>/cas_analyse_<XX>.pptx
 │   │   ├── fusion_pptx.py       #     concaténation de .pptx (modèle, images, notes, sections)
+│   │   ├── encart_pptx.py       #     encart des PPT exportés (valeurs de l'audit, liens SharePoint)
 │   │   ├── lignes_excel.py      #     lignes complètes des ID (export CSV, variables des PPT)
 │   │   └── export.py            #     écriture HTML / XLSX / CSV, ouverture
 │   ├── views/                   #   rendu
@@ -839,7 +866,7 @@ audit_validation_finale/
 .venv\Scripts\python -m pytest
 ```
 
-683 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
+702 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
 critères de validité (dates en texte, casse, valeurs acceptées), audit par ligne et par
 ID, rapport HTML (structure, échappement, données de copie par catégorie), exports
 Excel et CSV, import de listes (txt, csv, xlsx), réactivité de l'interface avec de longues listes (liste réelle de 320 codes INSEE), identification par ID imm (ID erreur partagé par plusieurs logements, doublons, lignes sans ID imm, migration de configuration), audit limité à des ID erreur ou ID imm saisis, connexion SharePoint par le navigateur, audit et mise à jour par l'API (faux serveur SharePoint local : versions, verrous, modification concurrente), source SharePoint (formats de lien, WebDAV, bibliothèque synchronisée,

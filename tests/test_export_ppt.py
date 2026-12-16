@@ -444,6 +444,7 @@ def test_bouton_exporter_les_ppt(racine, tmp_path, monkeypatch):
         journal = app.txt_log.get("1.0", tk.END)
         assert "📦 4 PPT exporté(s) dans 3 fichier(s), 1 ID erreur sans PPT exporté" in journal
         assert "13001_9" in journal and ouverts == [str(sortie)]
+        assert "ℹ 4 PPT : fichier audit illisible (fichier audit introuvable) : PPT exporté sans les valeurs" in journal
         # Deuxième export : le remplacement des fichiers existants est demandé
         traces.clear()
         app._exporter_ppts(dossier=str(sortie), ouvrir=False)
@@ -485,3 +486,240 @@ def test_export_rapide_lectures_et_departements_en_parallele(tmp_path):
     assert duree < 1.2 and pic[0] > export_ppt.LECTURES_PARALLELES      # plusieurs départements à la fois
     r = verifier(open(tmp_path / "Dep13" / "cas_analyse_13.pptx", "rb").read())
     assert [n for n, _ in r["sections"]] == [f"13001_{n}" for n in range(12)]   # ordre gardé malgré le parallélisme
+
+
+# ── Encart : valeurs du fichier audit et liens SharePoint ─────────
+from avf.services.encart_pptx import NOM_FORME, Encart, _Rect, choisir_zone, parties_encart, zones_libres  # noqa: E402
+from avf.services.export_ppt import encart_pour, racine_depuis_lien, url_sharepoint  # noqa: E402
+from avf.services.fusion_pptx import _Paquet  # noqa: E402
+from avf.services.lignes_excel import LigneComplete, LignesCommune  # noqa: E402
+
+SP = "https://globaltelko.sharepoint.com/sites/SwapAdresse/Documents partages/Etude Cible/audit_SNA"
+LIEN_PPT = ("https://globaltelko.sharepoint.com/:p:/r/sites/SwapAdresse/Documents%20partages/Etude%20Cible/"
+            "audit_SNA/Dep94/94078/analyse/cas_analyse_94078_10.pptx?web=1")
+ENTETES_ENCART = ["ID erreur", "Adresse", "Audit", "Date audit", "Auditeur", "Validation finale", "ID imm",
+                  "remarque ", "Analyse nombre de Logement", "Analyse log cible (si IPE OK, SNA OK, mettre vide)",
+                  "Lien vers le .ppt"]
+
+
+def test_urls_sharepoint():
+    assert url_sharepoint(SP, "Dep94/94078/analyse/cas_analyse_94078_10.pptx", "p") == LIEN_PPT
+    assert url_sharepoint(SP + "/", "Dep94\\94078\\audit_94078.xlsx") == (
+        "https://globaltelko.sharepoint.com/:p:/r/sites/SwapAdresse/Documents%20partages/Etude%20Cible/"
+        "audit_SNA/Dep94/94078/audit_94078.xlsx?web=1")
+    # Lien de partage (« /:f:/r/… ») ou déjà encodé : même résultat
+    assert url_sharepoint(LIEN_PPT.split("/Dep94")[0], "Dep94/94078/analyse/cas_analyse_94078_10.pptx", "p") == LIEN_PPT
+    assert racine_depuis_lien(LIEN_PPT, "94") == SP
+    assert racine_depuis_lien("https://x/y/z.pptx", "94") == ""
+
+
+def _lignes(valeurs: list[dict], erreur: str = "") -> LignesCommune:
+    return LignesCommune("94078", chemin="C:/R/Dep94/94078/audit_94078.xlsx", entetes=ENTETES_ENCART,
+                         lignes=[LigneComplete(n, v, id_erreur=v.get("ID erreur", "")) for n, v in enumerate(valeurs, 2)],
+                         erreur=erreur, par_imm=False)
+
+
+def test_encart_pour_valeurs_et_liens():
+    lignes = _lignes([
+        {"ID erreur": "94078_10", "remarque ": "1 BAL visible", "Analyse nombre de Logement": "IPE OK",
+         "Analyse log cible (si IPE OK, SNA OK, mettre vide)": "", "Lien vers le .ppt": LIEN_PPT},
+        {"ID erreur": "94078_10", "remarque ": "2 BAL", "Analyse nombre de Logement": "IPE OK",
+         "Analyse log cible (si IPE OK, SNA OK, mettre vide)": "3", "Lien vers le .ppt": LIEN_PPT},
+    ])
+    encart, remarques = encart_pour("94078_10", "94078", lignes, "Dep94/94078/Analyse/cas_analyse_94078_10.pptx")
+    assert encart.lignes == [("remarque", "1 BAL visible / 2 BAL"), ("Analyse nombre de Logement", "IPE OK"),
+                             ("Analyse log cible (si IPE OK, SNA OK, mettre vide)", "3")]
+    assert encart.liens == [("lien sharepoint ppt", LIEN_PPT), (
+        "lien sharepoint vers audit_94078",
+        "https://globaltelko.sharepoint.com/:p:/r/sites/SwapAdresse/Documents%20partages/Etude%20Cible/"
+        "audit_SNA/Dep94/94078/audit_94078.xlsx?web=1")]
+    assert remarques == []
+
+
+def test_encart_pour_lien_absent_ou_audit_illisible():
+    lignes = _lignes([{"ID erreur": "94078_10", "remarque ": "x"}])
+    encart, remarques = encart_pour("94078_10", "94078", lignes, "Dep94/94078/Analyse/cas_analyse_94078_10.pptx",
+                                    racine_sharepoint="https://autre.sharepoint.com/sites/S/Docs/audit_SNA")
+    assert encart.liens[0][1] == ("https://autre.sharepoint.com/:p:/r/sites/S/Docs/audit_SNA/Dep94/94078/Analyse/"
+                                  "cas_analyse_94078_10.pptx?web=1")
+    assert encart.liens[1][1].startswith("https://autre.sharepoint.com/:p:/r/sites/S/Docs/audit_SNA/Dep94/94078/")
+    assert any("reconstruit" in r for r in remarques)
+    encart, remarques = encart_pour("94078_10", "94078", _lignes([], erreur="fichier audit introuvable"),
+                                    "Dep94/94078/Analyse/cas_analyse_94078_10.pptx")
+    assert encart.lignes[0] == ("Remarque", "") and encart.liens[0][1].startswith(
+        "https://globaltelko.sharepoint.com/:p:/r/sites/SwapAdresse/")               # adresse par défaut
+    assert any("fichier audit illisible" in r for r in remarques)
+    _e, remarques = encart_pour("94078_99", "94078", lignes, "x.pptx")
+    assert any("absent du fichier audit" in r for r in remarques)
+
+
+ENCART = Encart([("Remarque", "1 BAL visible & <ok>"), ("Analyse nombre de Logement", "IPE OK"),
+                 ("Analyse log cible (si IPE OK, SNA OK, mettre vide)", "")],
+                [("lien sharepoint ppt", LIEN_PPT + "&x=1"), ("lien sharepoint vers audit_94078", "https://h/a.xlsx")])
+
+
+def test_parties_encart_premiere_diapo_et_liens():
+    paquet = _Paquet(faire_pptx(["A1", "A2"]))
+    parties = parties_encart(paquet, ENCART)
+    assert set(parties) == {"ppt/slides/slide1.xml", "ppt/slides/_rels/slide1.xml.rels"}
+    xml = parties["ppt/slides/slide1.xml"].decode()
+    assert NOM_FORME in xml and "Remarque: </a:t>" in xml and "1 BAL visible &amp; &lt;ok&gt;" in xml
+    assert "Analyse log cible (si IPE OK, SNA OK, mettre vide): </a:t></a:r></a:p>" in xml    # valeur vide
+    rels = parties["ppt/slides/_rels/slide1.xml.rels"].decode()
+    assert 'Id="rIdAvf1"' in rels and 'Id="rIdAvf2"' in rels and rels.count('TargetMode="External"') == 3
+    assert "&amp;x=1" in rels and '<a:hlinkClick r:id="rIdAvf1"/>' in xml and '<a:hlinkClick r:id="rIdAvf2"/>' in xml
+    paquet.remplacer(parties)
+    assert parties_encart(paquet, ENCART) == {}                          # jamais deux fois
+    assert parties_encart(_Paquet(faire_pptx(["A"])), Encart()) == {}     # rien à écrire
+
+
+def test_encart_dans_la_fusion():
+    f = FusionPptx()
+    f.ajouter(faire_pptx(["A1", "A2"]), "a", modifier=lambda p: parties_encart(p, ENCART))
+    f.ajouter(faire_pptx(["B1"]), "b", modifier=lambda p: parties_encart(p, ENCART))
+    f.ajouter(faire_pptx(["C1"]), "c")
+    r = verifier(f.contenu())
+    z = r["z"]
+    avec = [NOM_FORME in z.read(d).decode() for d in r["diapos"]]
+    assert avec == [True, False, True, False]                            # 1re diapo de chaque PPT annoté
+    rels = z.read(r["diapos"][2].replace("slides/", "slides/_rels/") + ".rels").decode()
+    assert "cas_analyse_94078_10.pptx?web=1&amp;x=1" in rels and 'TargetMode="External"' in rels
+    assert NOM_FORME not in z.read(r["diapos"][3]).decode()
+
+
+def _diapo_modele(image_y: int) -> str:
+    """Positions du modèle réel (px de 800 × 450, 1 px = 11 430 EMU)."""
+    def forme(x, y, cx, cy):
+        return (f'<p:sp><p:spPr><a:xfrm><a:off x="{x * 11430}" y="{y * 11430}"/><a:ext cx="{cx * 11430}" '
+                f'cy="{cy * 11430}"/></a:xfrm></p:spPr></p:sp>')
+    return ("<p:sld><p:cSld><p:spTree>" + forme(41, 10, 717, 61) + forme(41, 60, 122, 20) + forme(41, 77, 192, 20)
+            + forme(41, 100, 250, 20) + forme(347, 69, 144, 22) + forme(347, 90, 400, 79)
+            + forme(92, image_y, 616, 184) + "</p:spTree></p:cSld></p:sld>")
+
+
+def test_zone_libre_sous_les_textes_au_dessus_de_l_image():
+    zones = zones_libres(_diapo_modele(190), 9144000, 5143500)
+    gauche = zones[0]
+    assert round(gauche.x / 11430) == 41 and 120 < gauche.y / 11430 < 130
+    assert gauche.x + gauche.cx < 347 * 11430 and gauche.y + gauche.cy < 190 * 11430
+    textes = [f"{l}: {v}" for l, v in ENCART.lignes] + ["lien sharepoint ppt   |   lien sharepoint vers audit_94078"]
+    zone, taille = choisir_zone(zones, textes)
+    assert zone is gauche and 6 <= taille <= 9
+    # Image plus haute : plus la place à gauche → sous l'image, sur toute la largeur
+    zones = zones_libres(_diapo_modele(130), 9144000, 5143500)
+    zone, _taille = choisir_zone(zones, textes)
+    assert zone is zones[1] and zone.y > (130 + 184) * 11430 and zone.cx > 600 * 11430
+
+
+def test_choisir_zone_trop_petite_prend_celle_qui_deborde_le_moins():
+    petites = [_Rect(0, 0, 3000000, 100000), _Rect(0, 0, 9000000, 300000)]
+    zone, taille = choisir_zone(petites, ["x" * 300] * 6)
+    assert zone is petites[1] and taille == 6
+
+
+def test_export_avec_encart_depuis_le_fichier_audit(tmp_path):
+    r = str(tmp_path / "audit_SNA")
+    ecrire_audit(os.path.join(r, "Dep94", "94078", "audit_94078.xlsx"), [
+        ["94078_10", "a", None, None, None, None, imm("94078", 2), "1 BAL visible", "IPE OK", "", LIEN_PPT],
+        ["94078_2", "b", None, None, None, None, imm("94078", 3), "", "SNA KO", "4", ""],
+    ], entetes=ENTETES_ENCART)
+    for n in (10, 2):
+        faire_pptx([f"PPT 94078_{n}"], chemin=os.path.join(r, "Dep94", "94078", "Analyse", f"cas_analyse_94078_{n}.pptx"))
+    bilan = exporter_ppts({"94078": ["94078_10", "94078_2"]}, SourceAudit(LOCAL, r), str(tmp_path / "out"),
+                          racine_sharepoint=SP)
+    res = verifier(open(tmp_path / "out" / "Dep94" / "cas_analyse_94.pptx", "rb").read())
+    z = res["z"]
+    assert res["textes"] == ["PPT 94078_2", "PPT 94078_10"]
+    deuxieme = z.read(res["diapos"][1]).decode()
+    assert "Remarque: </a:t></a:r><a:r>" not in deuxieme      # libellé tel qu'en-tête du fichier : « remarque »
+    assert "remarque: </a:t>" in deuxieme and "1 BAL visible" in deuxieme and "IPE OK" in deuxieme
+    rels = z.read(res["diapos"][1].replace("slides/", "slides/_rels/") + ".rels").decode()
+    assert LIEN_PPT in rels and "/:p:/r/sites/SwapAdresse/Documents%20partages/Etude%20Cible/audit_SNA/" \
+        "Dep94/94078/audit_94078.xlsx?web=1" in rels
+    premier = z.read(res["diapos"][0]).decode()
+    assert "SNA KO" in premier and "mettre vide): </a:t></a:r><a:r>" in premier
+    rels = z.read(res["diapos"][0].replace("slides/", "slides/_rels/") + ".rels").decode()
+    assert "/:p:/r/sites/SwapAdresse/Documents%20partages/Etude%20Cible/audit_SNA/Dep94/94078/Analyse/" \
+        "cas_analyse_94078_2.pptx?web=1" in rels                      # colonne vide : lien reconstruit
+    assert list(bilan.remarques) == ["lien absent de la colonne « Lien vers le .ppt » : lien du PPT reconstruit"]
+    assert bilan.remarques[list(bilan.remarques)[0]] == ["94078_2"]
+    # Sans encart : PPT inchangés
+    exporter_ppts({"94078": ["94078_10"]}, SourceAudit(LOCAL, r), str(tmp_path / "brut"), encart=False)
+    brut = verifier(open(tmp_path / "brut" / "Dep94" / "cas_analyse_94.pptx", "rb").read())
+    assert NOM_FORME not in brut["z"].read(brut["diapos"][0]).decode()
+
+
+def test_export_avec_encart_rapide(tmp_path):
+    """300 PPT, fichier audit de 300 lignes : encart et liens compris, l'export reste rapide."""
+    import time
+    r = str(tmp_path / "audit_SNA")
+    ecrire_audit(os.path.join(r, "Dep94", "94078", "audit_94078.xlsx"),
+                 [[f"94078_{n}", "a", None, None, None, None, imm("94078", n + 2), f"BAL {n}", "IPE OK", "", ""]
+                  for n in range(300)], entetes=ENTETES_ENCART)
+    contenu = faire_pptx(["PPT"])
+
+    class Acces:
+        def lister(self, commune):
+            return [f"{r}/Dep94/94078/Analyse/cas_analyse_94078_{n}.pptx" for n in range(300)]
+
+        def lire(self, chemin):
+            return contenu
+
+    depart = time.perf_counter()
+    bilan = exporter_ppts({"94078": [f"94078_{n}" for n in range(300)]}, SourceAudit(LOCAL, r), str(tmp_path / "o"),
+                          acces_ppts=Acces(), racine_sharepoint=SP)
+    assert time.perf_counter() - depart < 5 and bilan.nb_ppt == 300 and not bilan.echecs
+    res = verifier(open(tmp_path / "o" / "Dep94" / "cas_analyse_94.pptx", "rb").read())
+    assert "BAL 299" in res["z"].read(res["diapos"][-1]).decode()
+
+
+# ── Liens SharePoint : formes d'adresse réelles (diagnostic des liens invalides) ─
+VUE = ("https://globaltelko.sharepoint.com/sites/SwapAdresse/Documents%20partages/Forms/AllItems.aspx?id=%2Fsites"
+       "%2FSwapAdresse%2FDocuments%20partages%2FEtude%20Cible%2Faudit%5FSNA&viewid=1b411da7%2D44ee&sharingv2=true"
+       "&FolderCTID=0x0120")
+BON_PPT = ("https://globaltelko.sharepoint.com/:p:/r/sites/SwapAdresse/Documents%20partages/Etude%20Cible/audit_SNA/"
+           "Dep77/77482/analyse/cas_analyse_77482_214.pptx?web=1")
+BON_AUDIT = ("https://globaltelko.sharepoint.com/:p:/r/sites/SwapAdresse/Documents%20partages/Etude%20Cible/"
+             "audit_SNA/Dep77/77482/audit_77482.xlsx?web=1")
+
+
+@pytest.mark.parametrize("racine", [
+    VUE,                                                                             # vue de bibliothèque (config)
+    SP, SP + "/", SP.replace(" ", "%20"),                                            # lien direct
+    "https://globaltelko.sharepoint.com/:f:/r/sites/SwapAdresse/Documents%20partages/Etude%20Cible/audit_SNA?csf=1&web=1",
+    "https://globaltelko.sharepoint.com/sites/SwapAdresse/Documents%20partages/Forms/AllItems.aspx?RootFolder="
+    "%2Fsites%2FSwapAdresse%2FDocuments%20partages%2FEtude%20Cible%2Faudit%5FSNA",
+])
+def test_liens_identiques_aux_exemples_quelle_que_soit_l_adresse(racine):
+    assert url_sharepoint(racine, "Dep77/77482/analyse/cas_analyse_77482_214.pptx") == BON_PPT
+    assert url_sharepoint(racine, "Dep77/77482/audit_77482.xlsx") == BON_AUDIT
+
+
+def _lignes_77(lien: str) -> LignesCommune:
+    return LignesCommune("77482", chemin="C:/R/Dep77/77482/audit_77482.xlsx", entetes=["ID erreur", "Lien vers le .ppt"],
+                         lignes=[LigneComplete(2, {"ID erreur": "77482_214", "Lien vers le .ppt": lien},
+                                               id_erreur="77482_214")], par_imm=False)
+
+
+@pytest.mark.parametrize("lien, remarque", [
+    (BON_PPT, None),                                                                  # colonne remplie : gardé
+    ("", "lien absent de la colonne"),                                                # vide : reconstruit
+    (BON_PPT.replace("_214", "_215"), "pour un autre PPT"),                           # lien d'une autre ligne
+])
+def test_encart_avec_la_config_reelle(lien, remarque):
+    """Diagnostic : la config garde une vue « AllItems.aspx?id=… » ; les liens en étaient faux
+    (« …/Forms/AllItems.aspx/Dep77/… » : PPT « cannot download », audit vers une autre page)."""
+    encart, remarques = encart_pour("77482_214", "77482", _lignes_77(lien),
+                                    "Dep77\\77482\\analyse\\cas_analyse_77482_214.pptx", racine_sharepoint=VUE)
+    assert encart.liens == [("lien sharepoint ppt", BON_PPT), ("lien sharepoint vers audit_77482", BON_AUDIT)]
+    assert (remarque is None and remarques == []) or any(remarque in r for r in remarques)
+
+
+def test_lien_reconstruit_sans_dossier_analyse_connu():
+    encart, _r = encart_pour("77482_214", "77482", _lignes_77(""), "ailleurs/cas_analyse_77482_214.pptx",
+                             racine_sharepoint=VUE)
+    assert encart.liens[0][1] == BON_PPT
+    # Adresse inexploitable (sans hôte) : adresse par défaut
+    encart, _r = encart_pour("77482_214", "77482", _lignes_77(""), "Dep77/77482/analyse/cas_analyse_77482_214.pptx",
+                             racine_sharepoint="C:\\Users\\x\\Documents")
+    assert encart.liens == [("lien sharepoint ppt", BON_PPT), ("lien sharepoint vers audit_77482", BON_AUDIT)]
