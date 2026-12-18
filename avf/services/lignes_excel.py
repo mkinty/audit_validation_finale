@@ -34,6 +34,7 @@ from ..models.audit import PAR_ID_IMM
 from ..models.colonnes import ColonnesAudit
 from ..models.source import SourceAudit
 from .lecture_audit import formater_valeur
+from ..views.presentation import cellule_csv, code_commune
 
 warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
 
@@ -255,11 +256,11 @@ def generer_csv_lignes(resultats: Sequence[LignesCommune]) -> str:
     for r in resultats:
         for ligne in r.lignes:
             saisi = ligne.id_imm if r.par_imm else ligne.id_erreur
-            ecrivain.writerow([r.commune, r.chemin, ligne.ligne, saisi, "trouvé"]
-                              + [ligne.valeurs.get(n, "") for n in noms])
+            ecrivain.writerow([cellule_csv(v) for v in [code_commune(r.commune), r.chemin, ligne.ligne, saisi, "trouvé"]
+                               + [ligne.valeurs.get(n, "") for n in noms]])
         for identifiant in r.introuvables:
             statut = r.erreur or "absent du fichier audit"
-            ecrivain.writerow([r.commune, r.chemin, "", identifiant, statut] + [""] * len(noms))
+            ecrivain.writerow([cellule_csv(code_commune(r.commune)), r.chemin, "", identifiant, statut] + [""] * len(noms))
     return tampon.getvalue()
 
 

@@ -600,6 +600,17 @@ imprimable (détails dépliés, toutes les lignes).
 
 Les valeurs sont exportées telles que lues, sans réinterprétation.
 
+**Codes INSEE.** Un code commune a toujours 5 caractères dans les exports.
+- Un code de 4 chiffres, dont le zéro de tête s'est perdu (« 4142 »), est complété
+  en « 04142 », et son département suit (Dep04).
+- Dans les CSV (rapport et `🧾 Lignes Excel`), un code à zéro de tête est écrit
+  `="04142"`. Excel l'affiche alors « 04142 », en texte, au lieu de le convertir en
+  nombre 4142 à l'ouverture.
+- La même protection s'applique à toute valeur numérique à zéro de tête, et aux nombres
+  de plus de 15 chiffres, qu'Excel arrondirait.
+- Les autres valeurs (`13001`, `2A004`, `04142_1`, `ID-…`) sont inchangées. Dans le
+  classeur `.xlsx`, les codes sont écrits en texte.
+
 ## Mise à jour : le processus de complete_excel_files
 
 La mise à jour appelle **tel quel** le moteur de complete_excel_files
@@ -866,7 +877,7 @@ audit_validation_finale/
 .venv\Scripts\python -m pytest
 ```
 
-702 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
+730 tests : détection, lecture (chemin rapide et repli openpyxl comparés),
 critères de validité (dates en texte, casse, valeurs acceptées), audit par ligne et par
 ID, rapport HTML (structure, échappement, données de copie par catégorie), exports
 Excel et CSV, import de listes (txt, csv, xlsx), réactivité de l'interface avec de longues listes (liste réelle de 320 codes INSEE), identification par ID imm (ID erreur partagé par plusieurs logements, doublons, lignes sans ID imm, migration de configuration), audit limité à des ID erreur ou ID imm saisis, connexion SharePoint par le navigateur, audit et mise à jour par l'API (faux serveur SharePoint local : versions, verrous, modification concurrente), source SharePoint (formats de lien, WebDAV, bibliothèque synchronisée,

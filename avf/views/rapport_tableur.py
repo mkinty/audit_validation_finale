@@ -47,21 +47,21 @@ def lignes_detail(rapport: RapportAudit, categorie: str = TOUTES) -> list[list]:
     for c in rapport.communes:
         if not c.lisible:
             e = p.etat(c)
-            lignes.append([f"Dep{c.departement}", c.commune, "", "", None, e.libelle,
+            lignes.append([*p.dep_et_commune(c), "", "", None, e.libelle,
                            *vides, c.message, c.chemin])
             continue
         for l in c.lignes_de(categorie):
             lignes.append(_ligne(c, l, rapport))
         for i in c.ids_introuvables:          # audit par ID : ID saisi absent du fichier
             id_imm, id_erreur = (i, "") if c.type_ids == "id_imm" else ("", i)
-            lignes.append([f"Dep{c.departement}", c.commune, id_imm, id_erreur, None, "ID introuvable",
+            lignes.append([*p.dep_et_commune(c), id_imm, id_erreur, None, "ID introuvable",
                            *vides, c.diagnostic(i), c.chemin])
     return lignes
 
 
 def _ligne(c: AuditCommune, l: LigneAudit, rapport: RapportAudit) -> list:
     return [
-        f"Dep{c.departement}", c.commune, l.id_imm, l.id_erreur, l.ligne, p.etat_ligne(l).libelle,
+        *p.dep_et_commune(c), l.id_imm, l.id_erreur, l.ligne, p.etat_ligne(l).libelle,
         *(l.valeur(col, rapport.colonnes) for col in rapport.colonnes_affichees), l.motifs, c.chemin,
     ]
 
@@ -72,7 +72,7 @@ def generer_csv(rapport: RapportAudit, categorie: str = TOUTES) -> str:
     ecrivain = csv.writer(tampon, delimiter=";", lineterminator="\r\n")
     ecrivain.writerow(entetes_lignes(rapport))
     for ligne in lignes_detail(rapport, categorie):
-        ecrivain.writerow(["" if v is None else v for v in ligne])
+        ecrivain.writerow([p.cellule_csv(v) for v in ligne])     # « 04142 » reste « 04142 » dans Excel
     return tampon.getvalue()
 
 
@@ -152,7 +152,7 @@ def _communes(ws, r: RapportAudit) -> None:
         e = p.etat(c)
         criteres = c.par_critere()
         ws.append([
-            f"Dep{c.departement}", c.commune, e.libelle, c.nb_ids, c.nb_ids_non_valides, c.nb_lignes,
+            *p.dep_et_commune(c), e.libelle, c.nb_ids, c.nb_ids_non_valides, c.nb_lignes,
             c.nb_lignes_valides, c.nb_lignes_non_valides, c.taux,
             *criteres.values(), c.chemin, c.message or " · ".join(c.avertissements),
         ])
@@ -183,7 +183,7 @@ def _ids_non_valides(ws, r: RapportAudit) -> None:
                 continue
             fautives = i.lignes_non_valides
             motifs = list(dict.fromkeys(a.message for l in fautives for a in l.anomalies))
-            ws.append([f"Dep{c.departement}", c.commune, i.identifiant, ", ".join(i.ids_erreur),
+            ws.append([*p.dep_et_commune(c), i.identifiant, ", ".join(i.ids_erreur),
                        ", ".join(str(l.ligne) for l in fautives), " · ".join(motifs)])
     _tableau(ws, [12, 10, 18, 20, 18, 90])
 

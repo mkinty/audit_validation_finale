@@ -95,3 +95,95 @@ def test_export_impossible_ne_laisse_pas_de_temporaire(rapport, tmp_path):
     with pytest.raises(OSError):
         exporter_xlsx(rapport, str(cible))
     assert not (tmp_path / "dossier.tmp").exists()
+
+
+# ── Codes INSEE à zéro de tête : jamais « 4142 » dans Excel ─────────
+from avf.views.presentation import cellule_csv  # noqa: E402
+
+from .conftest import ecrire_audit  # noqa: E402
+
+
+@pytest.mark.parametrize("valeur, attendu", [
+    ("04142", '="04142"'), ("01001", '="01001"'), ("04", '="04"'), ("1234567890123456", '="1234567890123456"'),
+    ("13001", "13001"), ("2A004", "2A004"), ("0", "0"), ("04142_1", "04142_1"), ("Dep04", "Dep04"),
+    ("ID-0414200000AB", "ID-0414200000AB"), ("", ""), (None, ""), (5, 5), ("0,5", "0,5"),
+])
+def test_cellule_csv(valeur, attendu):
+    assert cellule_csv(valeur) == attendu
+
+
+@pytest.fixture
+def rapport_zero(tmp_path):
+    racine = str(tmp_path / "audit_SNA")
+    ecrire_audit(os.path.join(racine, "Dep04", "04142", "audit_04142.xlsx"),
+                 [["04142_1", "a", "OK", "01/12/2026", "Al", "OK"], ["04142_2", "b", None, None, None, None]])
+    ecrire_audit(os.path.join(racine, "Dep13", "13001", "audit_13001.xlsx"), [["13001_1", "a", None, None, None, None]])
+    return auditer_communes(["04142", "13001"], racine)
+
+
+def test_csv_garde_le_zero_des_codes_insee(rapport_zero, tmp_path):
+    lignes = _lire_csv(exporter_csv(rapport_zero, str(tmp_path / "r.csv")))[1:]
+    communes = {l[1] for l in lignes}
+    assert communes == {'="04142"', "13001"}                  # protégé pour Excel ; 13001 inchangé
+    l = next(l for l in lignes if l[3] == "04142_2")
+    assert l[0] == "Dep04" and l[2] == imm("04142", 3)        # ID et département intacts
+    texte = open(tmp_path / "r.csv", encoding="utf-8-sig").read()
+    assert ';"=""04142""";' in texte                          # forme CSV standard : Excel lit ="04142"
+
+
+def test_xlsx_garde_le_zero_des_codes_insee(rapport_zero, tmp_path):
+    wb = load_workbook(exporter_xlsx(rapport_zero, str(tmp_path / "r.xlsx")))
+    assert {r[1] for r in wb["Lignes"].iter_rows(min_row=2, values_only=True)} == {"04142", "13001"}
+
+
+def test_csv_des_lignes_excel_garde_le_zero(tmp_path):
+    from avf.models.colonnes import ColonnesAudit
+    from avf.models.source import LOCAL, SourceAudit
+    from avf.services.lignes_excel import generer_csv_lignes, lire_communes
+    racine = str(tmp_path / "audit_SNA")
+    ecrire_audit(os.path.join(racine, "Dep04", "04142", "audit_04142.xlsx"), [["04142_1", "a", None, None, None, None]])
+    res = lire_communes({"04142": ["04142_1", "04142_9"]}, SourceAudit(LOCAL, racine), ColonnesAudit(), "id_erreur")
+    lignes = list(csv.reader(io.StringIO(generer_csv_lignes(res)), delimiter=";"))[1:]
+    assert [l[0] for l in lignes] == ['="04142"', '="04142"'] and lignes[0][3] == "04142_1"
+
+
+def test_excel_affiche_04142(rapport_zero, tmp_path):
+    """Contrôle réel : le CSV ouvert dans Excel affiche « 04142 » (sauté sans Excel)."""
+    win32 = pytest.importorskip("win32com.client")
+    from avf.services.export import ouvrir_fichier  # noqa: F401 — même fichier que l'outil ouvre
+    chemin = exporter_csv(rapport_zero, str(tmp_path / "r.csv"))
+    try:
+        excel = win32.DispatchEx("Excel.Application")
+    except Exception:  # noqa: BLE001
+        pytest.skip("Excel indisponible")
+    try:
+        excel.Visible = False
+        excel.DisplayAlerts = False
+        classeur = excel.Workbooks.Open(os.path.abspath(chemin), ReadOnly=True, Local=True)
+        feuille = classeur.Worksheets(1)
+        valeurs = {feuille.Cells(n, 2).Text for n in range(2, feuille.UsedRange.Rows.Count + 1)}
+        classeur.Close(False)
+    finally:
+        excel.Quit()
+    assert valeurs == {"04142", "13001"}
+
+
+@pytest.mark.parametrize("code, attendu", [
+    ("4142", "04142"), (" 4142 ", "04142"), ("1001", "01001"), ("04142", "04142"), ("13001", "13001"),
+    ("2A004", "2A004"), ("414", "414"), ("", ""), (None, ""),
+])
+def test_code_commune_complete_a_5_caracteres(code, attendu):
+    from avf.views.presentation import code_commune
+    assert code_commune(code) == attendu
+
+
+def test_export_complete_un_code_de_4_chiffres(tmp_path):
+    """Commune connue sous « 4142 » (zéro perdu) : exportée « 04142 », département Dep04."""
+    racine = str(tmp_path / "audit_SNA")
+    ecrire_audit(os.path.join(racine, "Dep41", "4142", "audit_4142.xlsx"), [["4142_1", "a", None, None, None, None]])
+    rapport = auditer_communes(["4142"], racine)
+    lignes = _lire_csv(exporter_csv(rapport, str(tmp_path / "r.csv")))[1:]
+    assert [(l[0], l[1]) for l in lignes] == [("Dep04", '="04142"')]
+    wb = load_workbook(exporter_xlsx(rapport, str(tmp_path / "r.xlsx")))
+    for onglet in ("Lignes", "Communes", "ID imm non valides"):
+        assert [r[:2] for r in wb[onglet].iter_rows(min_row=2, values_only=True)] == [("Dep04", "04142")], onglet

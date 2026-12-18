@@ -7,6 +7,8 @@ couleur ne porte jamais seule l'information).
 
 from __future__ import annotations
 
+import re
+
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -205,3 +207,32 @@ def encore_non_valides(rapport: RapportAudit, ids: Iterable[str], limite: int = 
     entete = (f"⚠ {nombre(len(trouves))} ID imm mis à jour mais encore non valide(s) au ré-audit — la "
               "règle ne s'applique pas à ces lignes (condition non remplie) ou une autre colonne reste à corriger :")
     return [entete, *trouves[:limite]] + ([f"   … (+{len(trouves) - limite})"] if len(trouves) > limite else [])
+
+
+# ── CSV ouvert dans Excel ─────────────────────────────────────────
+_ZERO_DE_TETE = re.compile(r"0\d+|\d{16,}")
+
+
+def cellule_csv(valeur):
+    """Valeur d'une cellule CSV, protégée de la conversion d'Excel à l'ouverture : un code
+    numérique à zéro de tête (code INSEE « 04142 », département « 04 ») ou de plus de 15
+    chiffres (arrondi par Excel) est écrit ``="04142"`` : Excel l'affiche tel quel, en texte,
+    au lieu de « 4142 ». Les autres valeurs sont inchangées."""
+    if valeur is None:
+        return ""
+    if isinstance(valeur, str) and _ZERO_DE_TETE.fullmatch(valeur.strip()):
+        return f'="{valeur.strip()}"'
+    return valeur
+
+
+def code_commune(commune) -> str:
+    """Code INSEE sur 5 caractères : un code de 4 chiffres a perdu son zéro de tête
+    (« 4142 », lu comme un nombre) → « 04142 ». Les autres codes sont inchangés."""
+    code = str(commune or "").strip()
+    return "0" + code if len(code) == 4 and code.isdigit() else code
+
+
+def dep_et_commune(c) -> tuple[str, str]:
+    """``("Dep04", "04142")`` d'une commune auditée, département tiré du code complété."""
+    code = code_commune(c.commune)
+    return (f"Dep{code[:2]}" if code != str(c.commune).strip() else f"Dep{c.departement}"), code
